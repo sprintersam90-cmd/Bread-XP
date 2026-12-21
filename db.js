@@ -26,6 +26,24 @@ function getPool() {
   return pool;
 }
 
+// Run related writes as one all-or-nothing database operation.
+async function withTransaction(work) {
+  const client = await getPool().connect();
+  try {
+    await client.query('BEGIN');
+    const result = await work(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (error) {
+    try { await client.query('ROLLBACK'); } catch (rollbackError) {
+      console.error('Database rollback failed:', rollbackError.message);
+    }
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
 async function checkDatabase() {
   const result = await getPool().query(
     'SELECT current_database() AS database, current_user AS role, NOW() AS server_time'
@@ -41,4 +59,4 @@ async function closeDatabase() {
   }
 }
 
-module.exports = { getPool, checkDatabase, closeDatabase };
+module.exports = { getPool, withTransaction, checkDatabase, closeDatabase };

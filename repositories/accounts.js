@@ -2,7 +2,7 @@
 
 const crypto = require('node:crypto');
 const { withTransaction, getPool } = require('../db');
-const { encryptSensitive, lookupHash, passwordHash, normalizePhone } = require('../security');
+const { encryptSensitive, lookupHash, passwordHash, verifyPassword, normalizePhone } = require('../security');
 
 const makeId = prefix => prefix + '_' + crypto.randomBytes(8).toString('hex');
 
@@ -79,4 +79,24 @@ async function createPlayerAccount(input) {
   });
 }
 
-module.exports = { findAccountByUsername, createPlayerAccount };
+async function authenticateAccount(username, password) {
+  const account = await findAccountByUsername(username);
+  if (!account || !account.is_active || !verifyPassword(password, account.password_hash)) return null;
+  const playerResult = account.role === 'player'
+    ? await getPool().query(
+        'SELECT id, first_name, gaming_username, campus, referral_code, invitation_code, status FROM players WHERE account_id = $1 LIMIT 1',
+        [account.id]
+      )
+    : { rows: [] };
+  if (account.role === 'player' && !playerResult.rowCount) return null;
+  if (playerResult.rows[0] && playerResult.rows[0].status === 'permanently_banned') return null;
+  return {
+    id: account.id,
+    username: account.username,
+    role: account.role,
+    displayName: account.display_name,
+    playerId: playerResult.rows[0]?.id || null
+  };
+}
+
+module.exports = { findAccountByUsername, authenticateAccount, createPlayerAccount };

@@ -7,7 +7,8 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node server.js",
-    "test": "node --test"
+    "test": "node --test",
+    "test:neon": "node --test test/neon-referrals.test.js"
   },
   "engines": {
     "node": ">=20"

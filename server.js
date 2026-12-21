@@ -4,6 +4,7 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { checkDatabase } = require('./db');
 const { URL } = require('node:url');
 const ROOT = __dirname, PUBLIC = path.join(ROOT, 'public'), DATA_DIR = process.env.BREAD_XP_DATA_DIR || path.join(ROOT, 'data');
 const DB_FILE = path.join(DATA_DIR, 'bread-xp.json');
@@ -89,6 +90,11 @@ async function api(req,res,url){const method=req.method,route=url.pathname;
  if(method==='POST'&&route==='/api/appeals'){ const a=role(req,['player']);const b=await body(req),p=db.players.find(x=>x.id===a.playerId);if(!p||p.status!=='suspended')throw Object.assign(new Error('No active suspension to appeal.'),{status:400});const sus=[...db.suspensions].reverse().find(x=>x.playerId===p.id);if(sus&&Date.now()>new Date(sus.appealDeadline).getTime())throw Object.assign(new Error('The seven-day appeal window has closed.'),{status:403});db.appeals.push({id:id('APL'),playerId:p.id,reason:clean(b.reason),at:now(),status:'pending'});audit(a,'SUSPENSION_APPEAL_SUBMITTED',p.id);save();return json(res,201,{ok:true});}
  if(method==='POST'&&route==='/api/profile'){const a=role(req,['player']);const b=await body(req),p=db.players.find(x=>x.id===a.playerId);if(b.paymentMethod)p.paymentMethod=clean(b.paymentMethod);if(b.paymentNumber)p.paymentNumber=normPhone(b.paymentNumber);if(b.notifications)p.notifications={...p.notifications,...b.notifications};audit(a,'PLAYER_PROFILE_UPDATED',p.id);save();return json(res,200,{ok:true});}
  if(method==='POST'&&route==='/api/founder/add-admin'){const a=role(req,['founder']);const b=await body(req);if(!b.username||!b.password||String(b.password).length<8||!['verification_admin','support_admin','finance_admin','distributor'].includes(b.role))throw Object.assign(new Error('Provide username, password (8+ characters) and a valid role.'),{status:400});if(db.users.some(u=>u.username===clean(b.username).toLowerCase()))throw Object.assign(new Error('Username already exists.'),{status:409});const u={id:id('U'),username:clean(b.username).toLowerCase(),passwordHash:passwordHash(b.password),role:b.role,playerId:null,displayName:clean(b.displayName)||clean(b.username)};db.users.push(u);audit(a,'ADMIN_ACCOUNT_CREATED',u.id,{username:u.username,role:u.role});save();return json(res,201,{ok:true,user:{id:u.id,username:u.username,role:u.role}});}
+ if(method==='GET'&&route==='/api/health/db'){
+  if(!process.env.DATABASE_URL)return json(res,503,{ok:false,database:'not_configured'});
+  try{await checkDatabase();return json(res,200,{ok:true,database:'connected'});}
+  catch(error){console.error('Database health check failed:',error.message);return json(res,503,{ok:false,database:'unavailable'});}
+ }
  if(method==='GET'&&route==='/api/health')return json(res,200,{ok:true,service:'Bread XP',mode:'local prototype',database:'local JSON file',time:now()});
  throw Object.assign(new Error('API route not found.'),{status:404});
  }catch(e){console.error(e);return json(res,e.status||500,{error:e.message||'Unexpected error'});}

@@ -224,7 +224,12 @@ async function resolveReferralDispute(disputeGroupId, winnerReferralId, note, ac
     const xpByReferral = new Map(priorAwards.rows.map(row => [row.referral_id, row]));
     const commissionByReferral = new Map(priorCommissions.rows.map(row => [row.referral_id, row]));
 
-    const winnerAlreadyRewarded = xpByReferral.has(winner.id) || commissionByReferral.has(winner.id);
+    const winnerHasXp = xpByReferral.has(winner.id);
+    const winnerHasCommission = commissionByReferral.has(winner.id);
+    if (winnerHasXp !== winnerHasCommission) {
+      throw new Error('Referral reward records are inconsistent; manual review is required before resolving this dispute.');
+    }
+    const winnerAlreadyRewarded = winnerHasXp && winnerHasCommission;
     const winningPlayer = players.get(winner.ambassador_player_id);
     if (!winningPlayer || (!winnerAlreadyRewarded && winningPlayer.status !== 'active')) {
       throw Object.assign(new Error('The selected ambassador is suspended or unavailable. Review the account before awarding this referral.'), { status: 423 });
@@ -264,6 +269,10 @@ async function resolveReferralDispute(disputeGroupId, winnerReferralId, note, ac
     }
 
     if (!winnerAlreadyRewarded) {
+      const pause = await client.query("SELECT setting_value FROM system_settings WHERE setting_key = 'globalPause'");
+      if (pause.rows[0]?.setting_value === true) {
+        throw Object.assign(new Error('Global Pause prevents new XP and commission awards. The dispute remains open for later resolution.'), { status: 423 });
+      }
       const seasonResult = await client.query(
         "SELECT id FROM seasons WHERE status IN ('active','closed_pending_approval') AND $1::timestamptz BETWEEN starts_at AND ends_at ORDER BY starts_at DESC LIMIT 1",
         [winner.submitted_at]

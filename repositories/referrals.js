@@ -224,6 +224,13 @@ async function resolveReferralDispute(disputeGroupId, winnerReferralId, note, ac
     const xpByReferral = new Map(priorAwards.rows.map(row => [row.referral_id, row]));
     const commissionByReferral = new Map(priorCommissions.rows.map(row => [row.referral_id, row]));
 
+    // Never resolve a dispute if any claim has only one side of its reward ledger.
+    for (const claim of claims) {
+      if (xpByReferral.has(claim.id) !== commissionByReferral.has(claim.id)) {
+        throw new Error('A disputed claim has incomplete XP or commission records; manual review is required.');
+      }
+    }
+
     const winnerHasXp = xpByReferral.has(winner.id);
     const winnerHasCommission = commissionByReferral.has(winner.id);
     if (winnerHasXp !== winnerHasCommission) {

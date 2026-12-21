@@ -190,6 +190,9 @@ async function decideReferral(referralId, decision, note, actor) {
 
 
 async function resolveReferralDispute(disputeGroupId, winnerReferralId, note, actor) {
+  if (!actor || actor.role !== 'founder') {
+    throw Object.assign(new Error('Only the Founder can make the final referral dispute decision.'), { status: 403 });
+  }
   if (!clean(disputeGroupId) || !clean(winnerReferralId)) {
     throw Object.assign(new Error('Select a dispute and the winning referral.'), { status: 400 });
   }

@@ -76,7 +76,7 @@ async function submitReferral(input, actor) {
        'referral', referralId, JSON.stringify({ ambassadorId: player.id, late, disputeGroupId })]
     );
 
-    return { id: referralId, status: existing.rowCount ? 'disputed' : 'pending', disputed: Boolean(existing.rowCount) };
+    return { id: referralId, status: existing.rowCount ? 'disputed' : 'pending', disputed: Boolean(existing.rowCount), disputeGroupId };
   });
 }
 

@@ -188,4 +188,121 @@ async function decideReferral(referralId, decision, note, actor) {
   });
 }
 
-module.exports = { submitReferral, decideReferral };
+
+async function resolveReferralDispute(disputeGroupId, winnerReferralId, note, actor) {
+  if (!clean(disputeGroupId) || !clean(winnerReferralId)) {
+    throw Object.assign(new Error('Select a dispute and the winning referral.'), { status: 400 });
+  }
+
+  return withTransaction(async client => {
+    const claimsResult = await client.query(
+      'SELECT * FROM referral_submissions WHERE dispute_group_id = $1 ORDER BY submitted_at FOR UPDATE',
+      [clean(disputeGroupId)]
+    );
+    const claims = claimsResult.rows;
+    const winner = claims.find(row => row.id === clean(winnerReferralId));
+    if (!winner || claims.length < 2 || claims.some(row => row.status !== 'disputed')) {
+      throw Object.assign(new Error('Dispute or selected claim not found, or the dispute is no longer open.'), { status: 404 });
+    }
+
+    // Lock all affected players in stable order to avoid conflicting concurrent resolutions.
+    const playerIds = [...new Set(claims.map(row => row.ambassador_player_id))].sort();
+    const playersResult = await client.query(
+      'SELECT id, status FROM players WHERE id = ANY($1::text[]) ORDER BY id FOR UPDATE',
+      [playerIds]
+    );
+    const players = new Map(playersResult.rows.map(row => [row.id, row]));
+
+    const priorAwards = await client.query(
+      "SELECT referral_id, player_id, season_id, amount FROM xp_transactions WHERE referral_id = ANY($1::text[]) AND transaction_type = 'referral_verified'",
+      [claims.map(row => row.id)]
+    );
+    const priorCommissions = await client.query(
+      "SELECT referral_id, player_id, amount FROM commission_transactions WHERE referral_id = ANY($1::text[]) AND transaction_type = 'earned'",
+      [claims.map(row => row.id)]
+    );
+    const xpByReferral = new Map(priorAwards.rows.map(row => [row.referral_id, row]));
+    const commissionByReferral = new Map(priorCommissions.rows.map(row => [row.referral_id, row]));
+
+    const winnerAlreadyRewarded = xpByReferral.has(winner.id) || commissionByReferral.has(winner.id);
+    const winningPlayer = players.get(winner.ambassador_player_id);
+    if (!winningPlayer || (!winnerAlreadyRewarded && winningPlayer.status !== 'active')) {
+      throw Object.assign(new Error('The selected ambassador is suspended or unavailable. Review the account before awarding this referral.'), { status: 423 });
+    }
+
+    for (const loser of claims.filter(row => row.id !== winner.id)) {
+      const xpAward = xpByReferral.get(loser.id);
+      if (xpAward) {
+        await client.query(
+          "INSERT INTO xp_transactions (id, player_id, season_id, referral_id, amount, transaction_type, idempotency_key, actor_account_id, note) VALUES ($1,$2,$3,$4,$5,'dispute_reversal',$6,$7,$8)",
+          [makeId('XP'), xpAward.player_id, xpAward.season_id, loser.id, -Math.abs(Number(xpAward.amount)),
+           'dispute-reversal:' + loser.id, actor.id, clean(note) || 'Founder dispute resolution']
+        );
+        if (xpAward.season_id) {
+          await client.query(
+            'UPDATE player_season_stats SET seasonal_xp = GREATEST(0, seasonal_xp - $3), verified_referrals = GREATEST(0, verified_referrals - 1) WHERE season_id = $1 AND player_id = $2',
+            [xpAward.season_id, xpAward.player_id, Math.abs(Number(xpAward.amount))]
+          );
+        }
+      }
+      const earned = commissionByReferral.get(loser.id);
+      if (earned) {
+        await client.query(
+          "INSERT INTO commission_transactions (id, player_id, referral_id, amount, transaction_type, status, idempotency_key, actor_account_id, note) VALUES ($1,$2,$3,$4,'reversal','reconciled',$5,$6,$7)",
+          [makeId('COM'), earned.player_id, loser.id, -Math.abs(Number(earned.amount)),
+           'commission-reversal:' + loser.id, actor.id, clean(note) || 'Founder dispute resolution']
+        );
+      }
+      await client.query(
+        "UPDATE referral_submissions SET status = 'rejected', rewards_held = FALSE, resolved_at = now(), resolved_by = $2, decision_note = $3 WHERE id = $1",
+        [loser.id, actor.id, clean(note) || 'Not selected after Founder dispute review']
+      );
+      await client.query(
+        "INSERT INTO notifications (id, player_id, channel, category, message) VALUES ($1,$2,'in_app','referral_dispute',$3)",
+        [makeId('N'), loser.ambassador_player_id, 'Founder review has resolved the customer referral dispute. This claim was not selected.']
+      );
+    }
+
+    if (!winnerAlreadyRewarded) {
+      const seasonResult = await client.query(
+        "SELECT id FROM seasons WHERE status IN ('active','closed_pending_approval') AND $1::timestamptz BETWEEN starts_at AND ends_at ORDER BY starts_at DESC LIMIT 1",
+        [winner.submitted_at]
+      );
+      const seasonId = seasonResult.rows[0]?.id || null;
+      await client.query(
+        "INSERT INTO xp_transactions (id, player_id, season_id, referral_id, amount, transaction_type, idempotency_key, actor_account_id, note) VALUES ($1,$2,$3,$4,100,'referral_verified',$5,$6,$7)",
+        [makeId('XP'), winner.ambassador_player_id, seasonId, winner.id,
+         'referral-approved:' + winner.id, actor.id, 'Awarded after Founder dispute resolution']
+      );
+      await client.query(
+        "INSERT INTO commission_transactions (id, player_id, referral_id, amount, transaction_type, status, idempotency_key, actor_account_id, note) VALUES ($1,$2,$3,1,'earned','outstanding',$4,$5,$6)",
+        [makeId('COM'), winner.ambassador_player_id, winner.id,
+         'commission-earned:' + winner.id, actor.id, 'Awarded after Founder dispute resolution']
+      );
+      if (seasonId) {
+        await client.query(
+          'INSERT INTO player_season_stats (season_id, player_id, seasonal_xp, verified_referrals, last_xp_reached_at) VALUES ($1,$2,100,1,now()) ON CONFLICT (season_id, player_id) DO UPDATE SET seasonal_xp = player_season_stats.seasonal_xp + 100, verified_referrals = player_season_stats.verified_referrals + 1, last_xp_reached_at = now()',
+          [seasonId, winner.ambassador_player_id]
+        );
+      }
+      await client.query(
+        "INSERT INTO notifications (id, player_id, channel, category, message) VALUES ($1,$2,'in_app','referral_verified',$3)",
+        [makeId('N'), winner.ambassador_player_id, 'Founder review awarded your disputed referral: +100 XP and GH₵1 commission.']
+      );
+    }
+
+    await client.query(
+      "UPDATE referral_submissions SET status = 'verified', rewards_held = FALSE, verified_at = COALESCE(verified_at, now()), verified_by = $2, resolved_at = now(), resolved_by = $2, decision_note = $3 WHERE id = $1",
+      [winner.id, actor.id, clean(note) || 'Selected after Founder dispute review']
+    );
+    await client.query(
+      "INSERT INTO audit_logs (id, actor_account_id, actor_role, action, target_type, target_id, details) VALUES ($1,$2,$3,'REFERRAL_DISPUTE_RESOLVED','referral_dispute',$4,$5::jsonb)",
+      [makeId('AUD'), actor.id, actor.role, disputeGroupId,
+       JSON.stringify({ winnerReferralId: winner.id, claimIds: claims.map(row => row.id), note: clean(note), reversedClaims: claims.filter(row => row.id !== winner.id).map(row => row.id) })]
+    );
+
+    return { disputeGroupId, winnerReferralId: winner.id, rejectedReferralIds: claims.filter(row => row.id !== winner.id).map(row => row.id) };
+  });
+}
+
+module.exports = { submitReferral, decideReferral, resolveReferralDispute };

@@ -59,14 +59,16 @@ All application tables are currently empty.
 
 ## Migration sequence
 
-1. Export the live JSON file from the current Render service without modifying it; preserve an immutable backup.
-2. Validate JSON shape, record counts, unique identifiers, foreign-key relationships, and financial/XP reconciliation.
-3. Implement a one-time importer with a dry-run mode, transaction rollback on any error, and an import ledger/checksum to prevent duplicate imports.
-4. Test the importer against a copy of the exported state on `bread-xp-development`.
-5. Replace JSON reads/writes with PostgreSQL repository methods and transaction boundaries; keep the original JSON backup untouched.
-6. Run integration tests for registration, login, referral approval, disputes, reversals, XP, commission and payment workflows.
-7. Verify restart/redeploy persistence on a non-production Render test service before any production cutover.
+The owner confirmed that the existing live JSON records are disposable test data and are not authoritative business records. Therefore, do not export or import those records as genuine history. Keep the existing JSON implementation available only as a temporary rollback reference while the new database-backed version is developed. Use a clearly labelled clean development seed on `bread-xp-development`; do not carry forward fabricated XP, commission, or referral history as if it were real.
+
+1. Complete a schema-to-application compatibility review. Resolve mismatches before writing data-access code, including the required `created_by` season actor, referral submitter/evidence fields, suspension-to-appeal relationship, notification channel mapping, payment-batch states, and achievement codes.
+2. Implement a PostgreSQL repository layer with parameterized queries and explicit transaction helpers. Do not use a whole-state JSON/JSONB snapshot as the permanent store.
+3. Convert authentication and player registration/profile reads and writes to PostgreSQL, including encrypted phone/payment details and keyed lookup hashes. Keep secrets out of source control.
+4. Convert public state and dashboard reads, seasons, referrals, XP, commission, prize contributions/awards, payments, notifications, suspensions/appeals, settings, and audit writes. Related business changes must be atomic transactions with idempotency protection.
+5. Add automated database integration tests against the Neon development branch for every converted workflow and for restart persistence. Retain the existing JSON-based tests until equivalent database tests pass; do not claim parity before then.
+6. Create a separate, protected test deployment using only the development branch and non-production credentials. Remove or disable hardcoded demo credentials before exposing any test deployment publicly.
+7. Verify all app routes read/write Neon, confirm data survives process restart/redeploy, and review security and operational safeguards. Only then prepare a separate production cutover plan for explicit owner approval.
 
 ## Current status
 
-Schema is installed on the Neon development branch. No real application records have been imported. No Render environment variables, deployment settings, or production database have been changed.
+Schema is installed on the Neon development branch and the connection helper exists, but the application still uses JSON for all business operations. No business records have been migrated or seeded in Neon. No Render environment variables, deployment settings, live service, or Neon production branch have been changed. The next implementation milestone is schema compatibility plus the PostgreSQL repository and account/player workflows.

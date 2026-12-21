@@ -53,7 +53,7 @@ function verifyPassword(password, stored) {
 }
 
 function normalizePhone(value) {
-  return String(value ?? '').trim().replace(/[^\\d+]/g, '');
+  return String(value ?? '').trim().replace(/[^\d+]/g, '');
 }
 
 module.exports = {

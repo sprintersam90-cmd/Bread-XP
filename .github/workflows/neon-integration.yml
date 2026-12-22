@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
   push:
     branches:
-      - neon-migration-work
+      - redx-storefront-development
     paths:
       - '.github/workflows/neon-integration.yml'
       - 'test/**'
@@ -35,7 +35,7 @@ jobs:
       - name: Check out migration branch
         uses: actions/checkout@v4
         with:
-          ref: neon-migration-work
+          ref: redx-storefront-development
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:

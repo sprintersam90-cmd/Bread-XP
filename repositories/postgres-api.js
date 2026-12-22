@@ -4,7 +4,8 @@ const crypto = require('node:crypto');
 const { authenticateAccount, createPlayerAccount } = require('./accounts');
 const { createSession, findSession, revokeSession } = require('./sessions');
 const { getPlatformState } = require('./platform-state');
-const { getPool } = require('../db');
+const { getPool, withTransaction } = require('../db');
+const { encryptSensitive, lookupHash, normalizePhone } = require('../security');
 
 const COOKIE = 'bread_sid';
 const clean = value => String(value ?? '').trim();
@@ -72,6 +73,175 @@ async function handlePostgresApi(req, res, url) {
     if (method === 'GET' && route === '/api/state') {
       const user = requireRole(await actor(req), ['player','founder','verification_admin','support_admin','finance_admin','distributor']);
       return sendJson(res, 200, await getPlatformState(user));
+    }
+    if (method === 'GET' && route === '/api/store/options') {
+      const [zones, points] = await Promise.all([
+        getPool().query('SELECT id, name, fee_pesewas FROM breadxp_v2.delivery_zones WHERE is_active = TRUE ORDER BY name'),
+        getPool().query('SELECT id, name, location_description FROM breadxp_v2.collection_points WHERE is_active = TRUE ORDER BY name')
+      ]);
+      return sendJson(res, 200, {
+        deliveryZones: zones.rows.map(row => ({ id:Number(row.id), name:row.name, feePesewas:Number(row.fee_pesewas) })),
+        collectionPoints: points.rows.map(row => ({ id:Number(row.id), name:row.name, locationDescription:row.location_description }))
+      });
+    }
+    if (method === 'POST' && route === '/api/store/orders') {
+      const input = await readBody(req);
+      const customerName = clean(input.customerName);
+      const phone = normalizePhone(input.phone).replace(/^\\+/, '');
+      const fulfilmentType = clean(input.fulfilmentType);
+      const deliveryAddress = clean(input.deliveryAddress);
+      const deliveryZoneId = input.deliveryZoneId ? Number(input.deliveryZoneId) : null;
+      const collectionPointId = input.collectionPointId ? Number(input.collectionPointId) : null;
+      const paymentMethod = clean(input.paymentMethod);
+      if (customerName.length < 2 || customerName.length > 100) {
+        throw Object.assign(new Error('Enter your name (2 to 100 characters).'), { status:400 });
+      }
+      if (!/^(0\\d{9}|233\\d{9})$/.test(phone)) {
+        throw Object.assign(new Error('Enter a valid Ghanaian phone number.'), { status:400 });
+      }
+      if (!['delivery','collection'].includes(fulfilmentType)) {
+        throw Object.assign(new Error('Choose delivery or collection.'), { status:400 });
+      }
+      if (fulfilmentType === 'delivery' && deliveryAddress.length < 5) {
+        throw Object.assign(new Error('Enter a delivery address or a clear campus/hostel landmark.'), { status:400 });
+      }
+      if (fulfilmentType === 'collection' && !collectionPointId) {
+        throw Object.assign(new Error('Choose an available collection point.'), { status:400 });
+      }
+      if (!['momo','cash'].includes(paymentMethod)) {
+        throw Object.assign(new Error('Choose Mobile Money or cash.'), { status:400 });
+      }
+      if (!Array.isArray(input.items) || input.items.length < 1 || input.items.length > 20) {
+        throw Object.assign(new Error('Your cart must contain between 1 and 20 different products.'), { status:400 });
+      }
+      const quantities = new Map();
+      for (const item of input.items) {
+        const productId = Number(item.productId);
+        const quantity = Number(item.quantity);
+        if (!Number.isSafeInteger(productId) || productId < 1 || !Number.isInteger(quantity) || quantity < 1 || quantity > 50) {
+          throw Object.assign(new Error('One or more cart quantities are invalid.'), { status:400 });
+        }
+        quantities.set(productId, (quantities.get(productId) || 0) + quantity);
+      }
+      if (quantities.size !== input.items.length) {
+        throw Object.assign(new Error('Remove duplicate product lines and try again.'), { status:400 });
+      }
+      const phoneHash = lookupHash(phone);
+      const phoneCiphertext = encryptSensitive(phone);
+      const result = await withTransaction(async client => {
+        let zone = null;
+        let point = null;
+        if (fulfilmentType === 'delivery' && deliveryZoneId) {
+          const found = await client.query(
+            'SELECT id, fee_pesewas FROM breadxp_v2.delivery_zones WHERE id=$1 AND is_active=TRUE FOR SHARE',
+            [deliveryZoneId]
+          );
+          if (!found.rowCount) throw Object.assign(new Error('That delivery area is no longer available.'), { status:409 });
+          zone = found.rows[0];
+        }
+        if (fulfilmentType === 'collection') {
+          const found = await client.query(
+            'SELECT id FROM breadxp_v2.collection_points WHERE id=$1 AND is_active=TRUE FOR SHARE',
+            [collectionPointId]
+          );
+          if (!found.rowCount) throw Object.assign(new Error('That collection point is no longer available.'), { status:409 });
+          point = found.rows[0];
+        }
+        const productIds = [...quantities.keys()].sort((a,b) => a-b);
+        const locked = await client.query(
+          `SELECT id, slug, name, price_pesewas, is_available, on_hand, reserved
+             FROM breadxp_v2.products
+            WHERE id = ANY($1::bigint[])
+            ORDER BY id
+            FOR UPDATE`,
+          [productIds]
+        );
+        if (locked.rowCount !== productIds.length) {
+          throw Object.assign(new Error('One or more products are no longer on the menu.'), { status:409 });
+        }
+        const items = [];
+        let subtotal = 0;
+        for (const product of locked.rows) {
+          const quantity = quantities.get(Number(product.id));
+          const available = Number(product.on_hand) - Number(product.reserved);
+          if (!product.is_available || product.price_pesewas === null || available < quantity) {
+            throw Object.assign(new Error(product.name + ' is currently unavailable in the requested quantity.'), { status:409 });
+          }
+          const unitPrice = Number(product.price_pesewas);
+          const lineTotal = unitPrice * quantity;
+          if (!Number.isSafeInteger(lineTotal) || !Number.isSafeInteger(subtotal + lineTotal)) {
+            throw Object.assign(new Error('The cart total is too large.'), { status:400 });
+          }
+          subtotal += lineTotal;
+          items.push({ productId:Number(product.id), name:product.name, unitPrice, quantity, lineTotal });
+        }
+        const previous = await client.query(
+          `SELECT EXISTS(
+             SELECT 1 FROM breadxp_v2.orders
+              WHERE customer_phone_lookup_hash=$1
+                AND fulfilment_status <> 'cancelled'
+           ) AS has_previous_order`,
+          [phoneHash]
+        );
+        const deliveryFee = zone ? Number(zone.fee_pesewas) : 0;
+        const total = subtotal + deliveryFee;
+        const needsReview = fulfilmentType === 'delivery' && !zone;
+        const orderCode = 'BW-' + new Date().toISOString().slice(0,10).replace(/-/g,'') + '-' + crypto.randomBytes(3).toString('hex').toUpperCase();
+        const inserted = await client.query(
+          `INSERT INTO breadxp_v2.orders
+             (order_code, account_id, customer_name, customer_phone_ciphertext,
+              customer_phone_lookup_hash, fulfilment_type, delivery_zone_id,
+              delivery_address, collection_point_id, payment_method, payment_status,
+              fulfilment_status, subtotal_pesewas, delivery_fee_pesewas, total_pesewas,
+              first_purchase_eligible, updated_at)
+           VALUES ($1,NULL,$2,$3,$4,$5,$6,$7,$8,$9,'pending',$10,$11,$12,$13,$14,now())
+           RETURNING id, order_code, fulfilment_status, payment_status`,
+          [orderCode, customerName, phoneCiphertext, phoneHash, fulfilmentType,
+           zone?.id || null, fulfilmentType === 'delivery' ? deliveryAddress : null,
+           point?.id || null, paymentMethod, needsReview ? 'under_review' : 'placed',
+           subtotal, deliveryFee, total, !previous.rows[0].has_previous_order]
+        );
+        const order = inserted.rows[0];
+        for (const item of items) {
+          await client.query(
+            `INSERT INTO breadxp_v2.order_items
+               (order_id, product_id, product_name_snapshot, unit_price_pesewas, quantity, line_total_pesewas)
+             VALUES ($1,$2,$3,$4,$5,$6)`,
+            [order.id, item.productId, item.name, item.unitPrice, item.quantity, item.lineTotal]
+          );
+          await client.query(
+            'UPDATE breadxp_v2.products SET reserved=reserved+$2 WHERE id=$1',
+            [item.productId, item.quantity]
+          );
+        }
+        await client.query(
+          `INSERT INTO breadxp_v2.payment_records (order_id, method, status, amount_pesewas)
+           VALUES ($1,$2,'pending',$3)`,
+          [order.id, paymentMethod, total]
+        );
+        await client.query(
+          `INSERT INTO breadxp_v2.audit_log (actor_account_id, action, entity_type, entity_id, details)
+           VALUES (NULL,'STORE_ORDER_PLACED','order',$1,$2::jsonb)`,
+          [String(order.id), JSON.stringify({
+            orderCode, fulfilmentType, paymentMethod, itemCount:items.length,
+            quantities:items.map(item => ({productId:item.productId,quantity:item.quantity})),
+            subtotalPesewas:subtotal, deliveryFeePesewas:deliveryFee,
+            deliveryFeePending:needsReview, totalPesewas:total,
+            firstPurchaseEligible:!previous.rows[0].has_previous_order
+          })]
+        );
+        return {
+          orderCode:order.order_code,
+          fulfilmentStatus:order.fulfilment_status,
+          paymentStatus:order.payment_status,
+          subtotalPesewas:subtotal,
+          deliveryFeePesewas:deliveryFee,
+          deliveryFeePending:needsReview,
+          totalPesewas:total,
+          itemCount:items.length
+        };
+      });
+      return sendJson(res, 201, { ok:true, order:result });
     }
     if (method === 'GET' && route === '/api/store/products') {
       const result = await getPool().query(`

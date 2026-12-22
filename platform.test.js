@@ -39,7 +39,7 @@ before(async()=>{
 after(()=>{if(child)child.kill('SIGTERM');if(dataDir)fs.rmSync(dataDir,{recursive:true,force:true});});
 
 test('public arena and static app are served',async()=>{
-  const home=await fetch(base+'/'); assert.equal(home.status,200); assert.match(await home.text(),/Bread XP/);
+  const home=await fetch(base+'/'); assert.equal(home.status,200); assert.match(await home.text(),/Breadwinner Empire/);
   const pub=await request('/api/public'); assert.equal(pub.status,200); assert.ok(pub.data.season); assert.ok(pub.data.players>=4);
 });
 

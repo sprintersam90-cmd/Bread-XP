@@ -100,8 +100,14 @@ test('Neon referral workflow preserves rewards, Founder authority and transactio
       assert.equal(commission.rows[0].n,1);
     });
 
-    await t.test('seasonal XP follows customer purchase time, not later referral submission time', async () => {
-      const purchaseAt = new Date(now.getTime() - 12 * 60 * 60 * 1000);
+    await t.test('seasonal XP follows purchase date across a season boundary', async () => {
+      const priorSeasonId = tag + '_prior_season';
+      await pool.query(
+        "INSERT INTO seasons (id,season_number,name,starts_at,ends_at,status,created_by) VALUES ($1,$2,$3,$4,$5,'closed_pending_approval',$6)",
+        [priorSeasonId, 990000 + Math.floor(Math.random()*9000), 'Prior Neon Test Season',
+         new Date(now.getTime()-72*3600000), new Date(now.getTime()-48*3600000), accountIds[0]]
+      );
+      const purchaseAt = new Date(now.getTime() - 60 * 60 * 60 * 1000);
       const submitted = await submitReferral(makeInput(playerIds[0], phone('7654324'), 'Purchase Date Customer', purchaseAt), actorVerifier);
       referralIds.push(submitted.id);
       const approved = await decideReferral(submitted.id, 'approve', 'Purchase-date season test', actorVerifier);
@@ -110,12 +116,20 @@ test('Neon referral workflow preserves rewards, Founder authority and transactio
         'SELECT season_id FROM xp_transactions WHERE referral_id=$1 AND transaction_type=$2',
         [submitted.id, 'referral_verified']
       );
-      assert.equal(award.rows[0].season_id, seasonId);
-      const stats = await pool.query(
+      assert.equal(award.rows[0].season_id, priorSeasonId);
+      const priorStats = await pool.query(
+        'SELECT seasonal_xp FROM player_season_stats WHERE season_id=$1 AND player_id=$2',
+        [priorSeasonId, playerIds[0]]
+      );
+      assert.equal(priorStats.rows[0].seasonal_xp, 100);
+      const currentStats = await pool.query(
         'SELECT seasonal_xp FROM player_season_stats WHERE season_id=$1 AND player_id=$2',
         [seasonId, playerIds[0]]
       );
-      assert.equal(stats.rows[0].seasonal_xp, 200);
+      assert.equal(currentStats.rows[0].seasonal_xp, 100);
+      await pool.query('DELETE FROM player_season_stats WHERE season_id=$1', [priorSeasonId]);
+      await pool.query('DELETE FROM xp_transactions WHERE referral_id=$1', [submitted.id]);
+      await pool.query('DELETE FROM seasons WHERE id=$1', [priorSeasonId]);
     });
 
     await t.test('a failed approval rolls back its status update and leaves no reward rows', async () => {

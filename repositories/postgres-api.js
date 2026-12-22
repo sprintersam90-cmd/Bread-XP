@@ -254,8 +254,7 @@ async function handlePostgresApi(req, res, url) {
           `SELECT EXISTS(
              SELECT 1 FROM breadxp_v2.orders
               WHERE customer_phone_lookup_hash=$1
-                AND fulfilment_status IN ('delivered','collected')
-                AND payment_status='confirmed'
+                AND fulfilment_status <> 'cancelled'
            ) AS has_previous_order`,
           [phoneHash]
         );

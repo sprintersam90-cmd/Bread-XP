@@ -11,8 +11,8 @@ const ROOT = __dirname, PUBLIC = path.join(ROOT, 'public'), DATA_DIR = process.e
 // Fail closed: this prototype still uses JSON as its operational store. Never expose
 // demo credentials or non-persistent sessions from a production deployment.
 const POSTGRES_STORAGE = process.env.BREAD_XP_STORAGE === 'postgres';
-if (process.env.NODE_ENV === 'production' && !POSTGRES_STORAGE) {
-  throw new Error('Unsafe deployment blocked: set BREAD_XP_STORAGE=postgres to use the persistent PostgreSQL API.');
+if (process.env.NODE_ENV === 'production') {
+  throw new Error('Unsafe deployment blocked: PostgreSQL migration is incomplete; several business routes are not yet implemented on the database backend.');
 }
 if (process.env.NODE_ENV === 'production' && (!process.env.BREAD_XP_ENCRYPTION_KEY || !process.env.BREAD_XP_LOOKUP_HMAC_KEY)) {
   throw new Error('Unsafe deployment blocked: encryption and lookup HMAC keys are required.');

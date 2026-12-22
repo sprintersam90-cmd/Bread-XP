@@ -5,15 +5,17 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { checkDatabase } = require('./db');
+const { handlePostgresApi } = require('./repositories/postgres-api');
 const { URL } = require('node:url');
 const ROOT = __dirname, PUBLIC = path.join(ROOT, 'public'), DATA_DIR = process.env.BREAD_XP_DATA_DIR || path.join(ROOT, 'data');
 // Fail closed: this prototype still uses JSON as its operational store. Never expose
 // demo credentials or non-persistent sessions from a production deployment.
-if (process.env.NODE_ENV === 'production') {
-  throw new Error('Unsafe deployment blocked: this server still uses JSON-backed routes and in-memory sessions. Production startup is disabled until the complete PostgreSQL-backed server and persistent authentication are implemented and verified.');
+const POSTGRES_STORAGE = process.env.BREAD_XP_STORAGE === 'postgres';
+if (process.env.NODE_ENV === 'production' && !POSTGRES_STORAGE) {
+  throw new Error('Unsafe deployment blocked: set BREAD_XP_STORAGE=postgres to use the persistent PostgreSQL API.');
 }
-if (process.env.NODE_ENV === 'production' && !process.env.BREAD_XP_ENCRYPTION_KEY) {
-  throw new Error('Unsafe deployment blocked: BREAD_XP_ENCRYPTION_KEY is required.');
+if (process.env.NODE_ENV === 'production' && (!process.env.BREAD_XP_ENCRYPTION_KEY || !process.env.BREAD_XP_LOOKUP_HMAC_KEY)) {
+  throw new Error('Unsafe deployment blocked: encryption and lookup HMAC keys are required.');
 }
 const DB_FILE = path.join(DATA_DIR, 'bread-xp.json');
 const PORT = Number(process.env.PORT || 3000);
@@ -108,5 +110,5 @@ async function api(req,res,url){const method=req.method,route=url.pathname;
  }catch(e){console.error(e);return json(res,e.status||500,{error:e.message||'Unexpected error'});}
 }
 const mime={'.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8','.js':'text/javascript; charset=utf-8','.json':'application/json; charset=utf-8','.svg':'image/svg+xml'};
-const server=http.createServer(async(req,res)=>{const url=new URL(req.url,'http://localhost');if(url.pathname.startsWith('/api/'))return api(req,res,url);let file=path.join(PUBLIC,url.pathname==='/'?'index.html':decodeURIComponent(url.pathname));if(!file.startsWith(PUBLIC)){res.writeHead(403);return res.end('Forbidden');}if(!fs.existsSync(file)||fs.statSync(file).isDirectory())file=path.join(PUBLIC,'index.html');try{res.writeHead(200,{'Content-Type':mime[path.extname(file)]||'application/octet-stream','Cache-Control':'no-cache'});fs.createReadStream(file).pipe(res);}catch{res.writeHead(404);res.end('Not found');}});
+const server=http.createServer(async(req,res)=>{const url=new URL(req.url,'http://localhost');if(url.pathname.startsWith('/api/'))return POSTGRES_STORAGE ? handlePostgresApi(req,res,url) : api(req,res,url);let file=path.join(PUBLIC,url.pathname==='/'?'index.html':decodeURIComponent(url.pathname));if(!file.startsWith(PUBLIC)){res.writeHead(403);return res.end('Forbidden');}if(!fs.existsSync(file)||fs.statSync(file).isDirectory())file=path.join(PUBLIC,'index.html');try{res.writeHead(200,{'Content-Type':mime[path.extname(file)]||'application/octet-stream','Cache-Control':'no-cache'});fs.createReadStream(file).pipe(res);}catch{res.writeHead(404);res.end('Not found');}});
 server.listen(PORT,()=>console.log(`Bread XP running at http://localhost:${PORT}`));

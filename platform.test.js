@@ -121,7 +121,7 @@ test('role dashboards expose only the functions assigned to each role',async()=>
   assert.equal(player.status,200);
   assert.equal(player.data.user.role,'player');
   assert.equal(player.data.users.length,0);
-  assert.equal(player.data.audit,undefined);
+  assert.deepEqual(player.data.audit,[]);
   assert.equal(finance.data.user.role,'finance_admin');
   assert.ok(Array.isArray(finance.data.paymentBatches));
   assert.equal(finance.data.users.length,0);

@@ -155,7 +155,7 @@ test('Neon referral workflow preserves rewards, Founder authority and transactio
     await pool.query('DELETE FROM player_season_stats WHERE season_id=$1 OR player_id = ANY($2::text[])',[seasonId,playerIds]);
     await pool.query('DELETE FROM referral_submissions WHERE id = ANY($1::text[]) OR submitted_by = ANY($2::text[])',[referralIds,accountIds]);
     await pool.query('DELETE FROM players WHERE id = ANY($1::text[])',[playerIds]);
-    await pool.query('DELETE FROM seasons WHERE id=$1',[seasonId]);
+    await pool.query('DELETE FROM seasons WHERE id = ANY($1::text[])',[ [seasonId, tag + '_prior_season'] ]);
     await pool.query('DELETE FROM accounts WHERE id = ANY($1::text[])',[accountIds]);
     await closeDatabase();
   }

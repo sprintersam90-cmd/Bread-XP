@@ -4,7 +4,7 @@ const {Pool}=require('pg');
 const ROOT=__dirname,PORT=Number(process.env.PORT||3000);
 const pool=new Pool({connectionString:process.env.DATABASE_URL,ssl:process.env.DATABASE_SSL==='false'?false:{rejectUnauthorized:true},max:8});
 const COOKIE='breadxp_sid';
-const clean=v=>String(v??'').trim(),phone=v=>clean(v).replace(/[^\\d+]/g,'');
+const clean=v=>String(v??'').trim(),phone=v=>clean(v).replace(/[^\d+]/g,'');
 function secret(n){if(!process.env[n])throw new Error(n+' is not configured');return process.env[n]}
 function lookup(p){return crypto.createHmac('sha256',secret('PHONE_LOOKUP_SECRET')).update(p).digest('hex')}
 function encrypt(v){const key=crypto.createHash('sha256').update(secret('PII_ENCRYPTION_KEY')).digest(),iv=crypto.randomBytes(12),c=crypto.createCipheriv('aes-256-gcm',key,iv);return Buffer.concat([iv,c.getAuthTag(),c.update(v,'utf8'),c.final()])}

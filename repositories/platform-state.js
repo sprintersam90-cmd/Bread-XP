@@ -1,0 +1,123 @@
+'use strict';
+
+const { getPool } = require('../db');
+
+const RANKS = [
+  { name: 'Rookie', min: 0 },
+  { name: 'Veteran', min: 500 },
+  { name: 'Master', min: 1000 },
+  { name: 'Grandmaster', min: 2000 },
+  { name: 'Mythic', min: 3000 }
+];
+
+function rankFor(xp) {
+  return [...RANKS].reverse().find(rank => Number(xp || 0) >= rank.min) || RANKS[0];
+}
+
+function publicPlayer(row, finance = false) {
+  const player = {
+    id: row.id,
+    firstName: row.show_first_name ? row.first_name : 'Anonymous',
+    username: row.gaming_username,
+    campus: row.campus,
+    referralCode: row.referral_code,
+    invitationCode: row.invitation_code,
+    status: row.status,
+    lifetimeXP: Number(row.lifetime_xp || 0),
+    seasonalXP: Number(row.seasonal_xp || 0),
+    verifiedReferrals: Number(row.verified_referrals || 0),
+    createdAt: row.created_at
+  };
+  if (finance) {
+    player.commissionEarned = Number(row.commission_earned || 0);
+    player.commissionPaid = Number(row.commission_paid || 0);
+    player.commissionDebt = 0;
+  }
+  return player;
+}
+
+async function getPlatformState(actor) {
+  if (!actor || !actor.id) throw Object.assign(new Error('Please sign in.'), { status: 401 });
+  const pool = getPool();
+  const playerRole = actor.role === 'player';
+  const finance = ['finance_admin', 'founder'].includes(actor.role);
+  const founder = actor.role === 'founder';
+  const support = ['support_admin', 'founder'].includes(actor.role);
+
+  const [seasonResult, playersResult, referralsResult, settingsResult, notificationResult,
+    achievementResult, seasonListResult, suspensionResult, appealResult, batchResult,
+    prizeResult, contributionResult, auditResult, usersResult] = await Promise.all([
+    pool.query("SELECT * FROM seasons WHERE status = 'active' ORDER BY starts_at DESC LIMIT 1"),
+    pool.query(`
+      SELECT p.*, COALESCE(x.lifetime_xp,0)::int AS lifetime_xp,
+             COALESCE(ss.seasonal_xp,0)::int AS seasonal_xp,
+             COALESCE(ss.verified_referrals,0)::int AS verified_referrals,
+             COALESCE(c.earned,0)::numeric AS commission_earned,
+             COALESCE(c.paid,0)::numeric AS commission_paid
+        FROM players p
+        LEFT JOIN LATERAL (SELECT SUM(amount) AS lifetime_xp FROM xp_transactions WHERE player_id=p.id) x ON TRUE
+        LEFT JOIN player_season_stats ss ON ss.player_id=p.id AND ss.season_id=(SELECT id FROM seasons WHERE status='active' LIMIT 1)
+        LEFT JOIN LATERAL (SELECT SUM(amount) FILTER (WHERE transaction_type='earned') AS earned,
+                                  SUM(amount) FILTER (WHERE transaction_type='paid') AS paid
+                             FROM commission_transactions WHERE player_id=p.id) c ON TRUE
+       ORDER BY p.created_at`),
+    pool.query(`
+      SELECT r.*, p.gaming_username AS ambassador_username
+        FROM referral_submissions r JOIN players p ON p.id=r.ambassador_player_id
+       ORDER BY r.submitted_at DESC LIMIT 500`),
+    pool.query('SELECT setting_key, setting_value FROM system_settings'),
+    pool.query('SELECT * FROM notifications WHERE player_id=$1 ORDER BY created_at DESC LIMIT 100', [actor.playerId || null]),
+    pool.query('SELECT * FROM achievements WHERE player_id=$1 ORDER BY awarded_at DESC', [actor.playerId || null]),
+    pool.query('SELECT * FROM seasons ORDER BY season_number DESC'),
+    support ? pool.query('SELECT * FROM suspensions ORDER BY suspended_at DESC') : Promise.resolve({ rows: [] }),
+    support ? pool.query('SELECT * FROM suspension_appeals ORDER BY submitted_at DESC') : Promise.resolve({ rows: [] }),
+    finance ? pool.query('SELECT * FROM payment_batches ORDER BY created_at DESC') : Promise.resolve({ rows: [] }),
+    pool.query(`SELECT COALESCE(SUM(reserve_allocation),0)::numeric AS contributed FROM prize_contributions`),
+    finance ? pool.query('SELECT * FROM prize_contributions ORDER BY recorded_at DESC') : Promise.resolve({ rows: [] }),
+    founder ? pool.query('SELECT * FROM audit_logs ORDER BY occurred_at DESC LIMIT 150') : Promise.resolve({ rows: [] }),
+    founder ? pool.query('SELECT id, username, role, display_name, player_id FROM accounts LEFT JOIN players ON players.account_id=accounts.id ORDER BY accounts.created_at') : Promise.resolve({ rows: [] })
+  ]);
+
+  const players = playersResult.rows.map(row => publicPlayer(row, finance));
+  const board = players.filter(p => p.status === 'active').sort((a,b) =>
+    b.seasonalXP-a.seasonalXP || a.createdAt-b.createdAt || b.verifiedReferrals-a.verifiedReferrals
+  ).map((p,index) => ({ ...p, rankName: rankFor(p.lifetimeXP).name, position: index+1 }));
+  const own = actor.playerId ? playersResult.rows.find(p => p.id === actor.playerId) : null;
+  let referrals = referralsResult.rows;
+  if (playerRole) referrals = referrals.filter(r => r.ambassador_player_id === actor.playerId);
+  else if (actor.role === 'distributor') referrals = referrals.filter(r => r.submitted_by === actor.id);
+  referrals = referrals.map(r => ({
+    id:r.id, customerName:r.customer_name, customerPhone:'PRIVATE',
+    ambassadorId:r.ambassador_player_id, ambassadorUsername:r.ambassador_username,
+    referralCode:r.referral_code, campus:r.campus, purchaseLoaves:r.purchase_loaves,
+    purchaseAmount:Number(r.purchase_amount), purchaseAt:r.purchase_at, submittedAt:r.submitted_at,
+    status:r.status, isLate:r.is_late, evidenceType:r.evidence_type,
+    evidenceReference:r.evidence_reference, rewardsHeld:r.rewards_held,
+    disputeGroupId:r.dispute_group_id, decisionNote:r.decision_note
+  }));
+  const settings = Object.fromEntries(settingsResult.rows.map(r => [r.setting_key, r.setting_value]));
+  const lifetime = own ? Number(own.lifetime_xp || 0) : 0;
+  const seasonal = own ? Number(own.seasonal_xp || 0) : 0;
+  const nextRank = RANKS.find(r => r.min > lifetime) || null;
+  const contributed = Number(prizeResult.rows[0]?.contributed || 0);
+  const committed = finance ? await pool.query("SELECT COALESCE(SUM(award_value),0)::numeric AS amount FROM championship_awards WHERE status IN ('claimable','claimed','held')") : { rows:[{amount:0}] };
+
+  return {
+    user:{ id:actor.id, username:actor.username, role:actor.role, displayName:actor.displayName },
+    player:own ? {
+      ...publicPlayer(own), rank:rankFor(lifetime).name, seasonalRank:rankFor(seasonal).name,
+      nextRank, commissionBalance:Math.max(0,Number(own.commission_earned||0)-Number(own.commission_paid||0))
+    } : null,
+    season:seasonResult.rows[0] || null,
+    players, leaderboard:board, referrals,
+    users:usersResult.rows.map(u=>({id:u.id,username:u.username,role:u.role,displayName:u.display_name,playerId:u.player_id})),
+    paymentBatches:batchResult.rows,
+    prizeReserve:Math.max(0,contributed-Number(committed.rows[0]?.amount||0)),
+    prizeLedger:[], contributions:contributionResult.rows,
+    audit:auditResult.rows, notifications:notificationResult.rows,
+    achievements:achievementResult.rows, settings, seasons:seasonListResult.rows,
+    suspensions:suspensionResult.rows, appeals:appealResult.rows
+  };
+}
+
+module.exports = { getPlatformState, rankFor, publicPlayer };

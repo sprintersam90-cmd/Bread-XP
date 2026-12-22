@@ -73,6 +73,27 @@ async function handlePostgresApi(req, res, url) {
       const user = requireRole(await actor(req), ['player','founder','verification_admin','support_admin','finance_admin','distributor']);
       return sendJson(res, 200, await getPlatformState(user));
     }
+    if (method === 'GET' && route === '/api/store/products') {
+      const result = await getPool().query(`
+        SELECT id, slug, name, description, image_url,
+               price_pesewas, is_available,
+               GREATEST(on_hand - reserved, 0)::int AS available_quantity
+          FROM breadxp_v2.products
+         ORDER BY name ASC, id ASC
+      `);
+      return sendJson(res, 200, {
+        products: result.rows.map(row => ({
+          id: Number(row.id),
+          slug: row.slug,
+          name: row.name,
+          description: row.description,
+          imageUrl: row.image_url,
+          pricePesewas: row.price_pesewas === null ? null : Number(row.price_pesewas),
+          isAvailable: row.is_available && Number(row.available_quantity) > 0,
+          availableQuantity: Number(row.available_quantity)
+        }))
+      });
+    }
     if (method === 'GET' && route === '/api/public') {
       const [season, players, verified] = await Promise.all([
         getPool().query("SELECT * FROM seasons WHERE status='active' LIMIT 1"),

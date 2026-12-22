@@ -9,6 +9,9 @@ on:
     paths:
       - '.github/workflows/neon-integration.yml'
       - 'test/**'
+      - 'platform.test.js'
+      - 'server.js'
+      - 'public/**'
       - 'repositories/**'
       - 'db.js'
       - 'security.js'
@@ -45,5 +48,7 @@ jobs:
           fi
       - name: Install dependencies
         run: npm install
+      - name: Run local investor prototype tests
+        run: npm test
       - name: Run Neon integration tests
         run: npm run test:neon

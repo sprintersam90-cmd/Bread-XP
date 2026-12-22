@@ -108,7 +108,10 @@ test('Neon referral workflow preserves rewards, Founder authority and transactio
          new Date(now.getTime()-72*3600000), new Date(now.getTime()-48*3600000), accountIds[0]]
       );
       const purchaseAt = new Date(now.getTime() - 60 * 60 * 60 * 1000);
-      const submitted = await submitReferral(makeInput(playerIds[0], phone('7654324'), 'Purchase Date Customer', purchaseAt), actorVerifier);
+      const lateInput = makeInput(playerIds[0], phone('7654324'), 'Purchase Date Customer', purchaseAt);
+      lateInput.evidenceType = 'payment_receipt';
+      lateInput.independentEvidence = 'test-receipt-reference';
+      const submitted = await submitReferral(lateInput, actorVerifier);
       referralIds.push(submitted.id);
       const approved = await decideReferral(submitted.id, 'approve', 'Purchase-date season test', actorVerifier);
       assert.equal(approved.xpAwarded, 100);
@@ -155,7 +158,7 @@ test('Neon referral workflow preserves rewards, Founder authority and transactio
     await pool.query('DELETE FROM player_season_stats WHERE season_id=$1 OR player_id = ANY($2::text[])',[seasonId,playerIds]);
     await pool.query('DELETE FROM referral_submissions WHERE id = ANY($1::text[]) OR submitted_by = ANY($2::text[])',[referralIds,accountIds]);
     await pool.query('DELETE FROM players WHERE id = ANY($1::text[])',[playerIds]);
-    await pool.query('DELETE FROM seasons WHERE id = ANY($1::text[])',[ [seasonId, tag + '_prior_season'] ]);
+    await pool.query('DELETE FROM seasons WHERE id = $1 OR id = $2',[seasonId, tag + '_prior_season']);
     await pool.query('DELETE FROM accounts WHERE id = ANY($1::text[])',[accountIds]);
     await closeDatabase();
   }

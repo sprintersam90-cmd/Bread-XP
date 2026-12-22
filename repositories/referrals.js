@@ -128,7 +128,7 @@ async function decideReferral(referralId, decision, note, actor) {
 
     const seasonResult = await client.query(
       "SELECT id FROM seasons WHERE status IN ('active','closed_pending_approval') AND $1::timestamptz BETWEEN starts_at AND ends_at ORDER BY starts_at DESC LIMIT 1",
-      [referral.submitted_at]
+      [referral.purchase_at]
     );
     const seasonId = seasonResult.rows[0]?.id || null;
 
@@ -285,7 +285,7 @@ async function resolveReferralDispute(disputeGroupId, winnerReferralId, note, ac
       }
       const seasonResult = await client.query(
         "SELECT id FROM seasons WHERE status IN ('active','closed_pending_approval') AND $1::timestamptz BETWEEN starts_at AND ends_at ORDER BY starts_at DESC LIMIT 1",
-        [winner.submitted_at]
+        [winner.purchase_at]
       );
       const seasonId = seasonResult.rows[0]?.id || null;
       await client.query(

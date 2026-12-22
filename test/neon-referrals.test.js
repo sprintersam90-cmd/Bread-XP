@@ -32,9 +32,9 @@ test('Neon referral workflow preserves rewards, Founder authority and transactio
   const actorVerifier = { id: accountIds[1], role: 'verification_admin' };
   const now = new Date();
   const phone = suffix => '+23320' + suffix.padStart(7, '0');
-  const makeInput = (ambassadorId, customerPhone, customerName) => ({
+  const makeInput = (ambassadorId, customerPhone, customerName, purchaseAt = now) => ({
     customerName, customerPhone, ambassadorId, purchaseLoaves: 2,
-    purchaseAmount: 30, purchaseAt: now.toISOString(), evidenceType: 'standard_record',
+    purchaseAmount: 30, purchaseAt: purchaseAt.toISOString(), evidenceType: 'standard_record',
     campus: 'Neon test campus'
   });
 
@@ -98,6 +98,24 @@ test('Neon referral workflow preserves rewards, Founder authority and transactio
       assert.equal(xp.rows[0].n,1);
       assert.equal(Number(commission.rows[0].total),1);
       assert.equal(commission.rows[0].n,1);
+    });
+
+    await t.test('seasonal XP follows customer purchase time, not later referral submission time', async () => {
+      const purchaseAt = new Date(now.getTime() - 12 * 60 * 60 * 1000);
+      const submitted = await submitReferral(makeInput(playerIds[0], phone('7654324'), 'Purchase Date Customer', purchaseAt), actorVerifier);
+      referralIds.push(submitted.id);
+      const approved = await decideReferral(submitted.id, 'approve', 'Purchase-date season test', actorVerifier);
+      assert.equal(approved.xpAwarded, 100);
+      const award = await pool.query(
+        'SELECT season_id FROM xp_transactions WHERE referral_id=$1 AND transaction_type=$2',
+        [submitted.id, 'referral_verified']
+      );
+      assert.equal(award.rows[0].season_id, seasonId);
+      const stats = await pool.query(
+        'SELECT seasonal_xp FROM player_season_stats WHERE season_id=$1 AND player_id=$2',
+        [seasonId, playerIds[0]]
+      );
+      assert.equal(stats.rows[0].seasonal_xp, 200);
     });
 
     await t.test('a failed approval rolls back its status update and leaves no reward rows', async () => {

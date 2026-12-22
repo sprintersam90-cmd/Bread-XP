@@ -2,6 +2,18 @@ name: Neon integration tests
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - neon-migration-work
+    paths:
+      - '.github/workflows/neon-integration.yml'
+      - 'test/**'
+      - 'repositories/**'
+      - 'db.js'
+      - 'security.js'
+      - 'schema.sql'
+      - 'package.json'
+      - 'package-lock.json'
 
 permissions:
   contents: read

@@ -13,6 +13,8 @@ on:
       - 'db.js'
       - 'security.js'
       - 'schema.sql'
+      - 'migrations/**'
+      - 'scripts/migrate.js'
       - 'package.json'
       - 'package-lock.json'
 

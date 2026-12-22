@@ -179,7 +179,7 @@ async function handlePostgresApi(req, res, url) {
       );
       return sendJson(res,200,{suggestions:result.rows.map(row=>({id:Number(row.id),customerName:row.customer_name,name:row.suggested_name,locationDescription:row.location_description,deliveryRound:row.delivery_round,status:row.status,feePesewas:row.fee_pesewas===null?null:Number(row.fee_pesewas),createdAt:row.created_at}))});
     }
-    const suggestionReview=route.match(/^\\/api\\/store\\/admin\\/collection-suggestions\\/(\\d+)\\/decision$/);
+    const suggestionReview=route.match(/^\/api\/store\/admin\/collection-suggestions\/(\d+)\/decision$/);
     if(method==='POST'&&suggestionReview){
       const user=requireRole(await actor(req),['founder','operations_admin']);
       const input=await readBody(req),decision=clean(input.decision),feePesewas=Number(input.feePesewas);

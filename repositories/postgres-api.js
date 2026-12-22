@@ -74,7 +74,7 @@ async function handlePostgresApi(req, res, url) {
       const user = requireRole(await actor(req), ['player','founder','verification_admin','support_admin','finance_admin','distributor']);
       return sendJson(res, 200, await getPlatformState(user));
     }
-    const inventoryRoute = route.match(/^\\/api\\/store\\/admin\\/products\\/(\\d+)\\/inventory$/);
+    const inventoryRoute = route.match(/^\/api\/store\/admin\/products\/(\d+)\/inventory$/);
     if (method === 'POST' && inventoryRoute) {
       const user = requireRole(await actor(req), ['founder']);
       const productId = Number(inventoryRoute[1]);

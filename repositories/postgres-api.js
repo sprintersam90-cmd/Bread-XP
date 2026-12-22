@@ -5,7 +5,7 @@ const { authenticateAccount, createPlayerAccount } = require('./accounts');
 const { createSession, findSession, revokeSession } = require('./sessions');
 const { getPlatformState } = require('./platform-state');
 const { getPool, withTransaction } = require('../db');
-const { encryptSensitive, lookupHash, normalizePhone } = require('../security');
+const { encryptSensitive, decryptSensitive, lookupHash, normalizePhone } = require('../security');
 
 const COOKIE = 'bread_sid';
 const clean = value => String(value ?? '').trim();
@@ -384,6 +384,126 @@ async function handlePostgresApi(req, res, url) {
         };
       });
       return sendJson(res, 201, { ok:true, order:result });
+    }
+    if (method === 'GET' && route === '/api/store/admin/orders') {
+      const user = requireRole(await actor(req), ['founder','finance_admin']);
+      const status = clean(url.searchParams.get('status') || '');
+      const round = clean(url.searchParams.get('round') || '');
+      const allowedStatuses = ['placed','under_review','preparing','ready','out_for_delivery','delivered','collected','cancelled'];
+      if (status && !allowedStatuses.includes(status)) throw Object.assign(new Error('Invalid order status filter.'),{status:400});
+      if (round && !['morning','evening'].includes(round)) throw Object.assign(new Error('Invalid delivery round filter.'),{status:400});
+      const result = await getPool().query(
+        `SELECT o.id,o.order_code,o.customer_name,o.customer_phone_ciphertext,o.fulfilment_type,
+                o.delivery_address,o.delivery_round,o.fulfilment_status,o.payment_method,o.payment_status,
+                o.subtotal_pesewas,o.delivery_fee_pesewas,o.total_pesewas,o.quote_status,o.created_at,
+                z.name AS zone_name,cp.name AS collection_point_name,o.suggested_collection_location,
+                COALESCE(items.lines,'[]'::json) AS items,
+                pr.provider_reference
+           FROM breadxp_v2.orders o
+           LEFT JOIN breadxp_v2.delivery_zones z ON z.id=o.delivery_zone_id
+           LEFT JOIN breadxp_v2.collection_points cp ON cp.id=o.collection_point_id
+           LEFT JOIN LATERAL (
+             SELECT json_agg(json_build_object('name',oi.product_name_snapshot,'quantity',oi.quantity,
+                      'unitPricePesewas',oi.unit_price_pesewas,'lineTotalPesewas',oi.line_total_pesewas)
+                      ORDER BY oi.id) AS lines
+               FROM breadxp_v2.order_items oi WHERE oi.order_id=o.id
+           ) items ON TRUE
+           LEFT JOIN LATERAL (
+             SELECT provider_reference FROM breadxp_v2.payment_records
+              WHERE order_id=o.id ORDER BY created_at DESC,id DESC LIMIT 1
+           ) pr ON TRUE
+          WHERE ($1='' OR o.fulfilment_status=$1)
+            AND ($2='' OR o.delivery_round=$2)
+          ORDER BY CASE o.fulfilment_status WHEN 'under_review' THEN 0 WHEN 'placed' THEN 1 WHEN 'preparing' THEN 2 WHEN 'ready' THEN 3 WHEN 'out_for_delivery' THEN 4 ELSE 5 END,
+                   o.created_at ASC
+          LIMIT 250`, [status,round]
+      );
+      return sendJson(res,200,{orders:result.rows.map(row=>({
+        id:Number(row.id),orderCode:row.order_code,customerName:row.customer_name,
+        phone:decryptSensitive(row.customer_phone_ciphertext),fulfilmentType:row.fulfilment_type,
+        deliveryAddress:row.delivery_address,deliveryRound:row.delivery_round,
+        deliveryZone:row.zone_name,collectionPoint:row.collection_point_name||row.suggested_collection_location,
+        fulfilmentStatus:row.fulfilment_status,paymentMethod:row.payment_method,
+        paymentStatus:row.payment_status,quoteStatus:row.quote_status,
+        subtotalPesewas:Number(row.subtotal_pesewas),deliveryFeePesewas:Number(row.delivery_fee_pesewas),
+        totalPesewas:Number(row.total_pesewas),items:row.items,providerReference:row.provider_reference,
+        createdAt:row.created_at
+      }))});
+    }
+    const orderStatusRoute = route.match(/^\\/api\\/store\\/admin\\/orders\\/(\\d+)\\/status$/);
+    if (method === 'POST' && orderStatusRoute) {
+      const user = requireRole(await actor(req), ['founder']);
+      const input = await readBody(req), nextStatus = clean(input.status);
+      const allowed = ['placed','under_review','preparing','ready','out_for_delivery','delivered','collected','cancelled'];
+      if (!allowed.includes(nextStatus)) throw Object.assign(new Error('Choose a valid order status.'),{status:400});
+      const result = await withTransaction(async client => {
+        const found = await client.query('SELECT id,fulfilment_type,fulfilment_status,payment_status FROM breadxp_v2.orders WHERE id=$1 FOR UPDATE',[Number(orderStatusRoute[1])]);
+        if (!found.rowCount) throw Object.assign(new Error('Order not found.'),{status:404});
+        const order = found.rows[0], current = order.fulfilment_status;
+        if (current === nextStatus) return {id:Number(order.id),status:current,unchanged:true};
+        const transitions = {
+          placed:['preparing','cancelled','under_review'],
+          under_review:['placed','cancelled'],
+          preparing:['ready','cancelled'],
+          ready:order.fulfilment_type==='delivery'?['out_for_delivery','cancelled']:['collected','cancelled'],
+          out_for_delivery:['delivered','cancelled']
+        };
+        if (!(transitions[current]||[]).includes(nextStatus)) throw Object.assign(new Error('That order status change is not allowed.'),{status:409});
+        if (['delivered','collected'].includes(nextStatus) && order.payment_status!=='confirmed') throw Object.assign(new Error('Confirm payment before completing this order.'),{status:409});
+        if (['delivered','collected'].includes(nextStatus)) {
+          const lines=await client.query('SELECT product_id,quantity FROM breadxp_v2.order_items WHERE order_id=$1',[order.id]);
+          for (const line of lines.rows) {
+            const updated=await client.query(
+              'UPDATE breadxp_v2.products SET on_hand=on_hand-$2,reserved=reserved-$2 WHERE id=$1 AND on_hand >= $2 AND reserved >= $2 RETURNING id',
+              [line.product_id,line.quantity]
+            );
+            if (!updated.rowCount) throw Object.assign(new Error('Stock reservation is inconsistent. Order completion was stopped for review.'),{status:409});
+          }
+        } else if (nextStatus==='cancelled') {
+          const lines=await client.query('SELECT product_id,quantity FROM breadxp_v2.order_items WHERE order_id=$1',[order.id]);
+          for (const line of lines.rows) {
+            const updated=await client.query('UPDATE breadxp_v2.products SET reserved=GREATEST(reserved-$2,0) WHERE id=$1 RETURNING id',[line.product_id,line.quantity]);
+            if (!updated.rowCount) throw Object.assign(new Error('Product record is missing; cancellation was stopped.'),{status:409});
+          }
+        }
+        await client.query('UPDATE breadxp_v2.orders SET fulfilment_status=$2,updated_at=now() WHERE id=$1',[order.id,nextStatus]);
+        await client.query(
+          `INSERT INTO breadxp_v2.audit_log(actor_account_id,action,entity_type,entity_id,details)
+           VALUES(NULL,'STORE_ORDER_STATUS_CHANGED','order',$1,$2::jsonb)`,
+          [String(order.id),JSON.stringify({from:current,to:nextStatus,actor:user.username})]
+        );
+        return {id:Number(order.id),status:nextStatus};
+      });
+      return sendJson(res,200,{ok:true,order:result});
+    }
+    const orderPaymentRoute = route.match(/^\\/api\\/store\\/admin\\/orders\\/(\\d+)\\/payment$/);
+    if (method === 'POST' && orderPaymentRoute) {
+      const user = requireRole(await actor(req), ['founder','finance_admin']);
+      const input=await readBody(req), paymentStatus=clean(input.status);
+      const reference=clean(input.providerReference);
+      if (!['confirmed','failed'].includes(paymentStatus)) throw Object.assign(new Error('Payment can only be confirmed or marked failed.'),{status:400});
+      const result=await withTransaction(async client=>{
+        const found=await client.query('SELECT id,fulfilment_status FROM breadxp_v2.orders WHERE id=$1 FOR UPDATE',[Number(orderPaymentRoute[1])]);
+        if(!found.rowCount)throw Object.assign(new Error('Order not found.'),{status:404});
+        if(found.rows[0].fulfilment_status==='cancelled'&&paymentStatus==='confirmed')throw Object.assign(new Error('A cancelled order cannot be marked as paid.'),{status:409});
+        const record=await client.query('SELECT id FROM breadxp_v2.payment_records WHERE order_id=$1 ORDER BY created_at DESC,id DESC LIMIT 1 FOR UPDATE',[found.rows[0].id]);
+        if(!record.rowCount)throw Object.assign(new Error('Payment record not found.'),{status:409});
+        await client.query(
+          'UPDATE breadxp_v2.payment_records SET status=$2,provider_reference=NULLIF($3,\'\'),verified_by=$4,verified_at=now() WHERE id=$1',
+          [record.rows[0].id,paymentStatus,reference,user.username]
+        );
+        await client.query(
+          'UPDATE breadxp_v2.orders SET payment_status=$2,payment_verified_at=now(),payment_verified_by=$3,updated_at=now() WHERE id=$1',
+          [found.rows[0].id,paymentStatus,user.username]
+        );
+        await client.query(
+          `INSERT INTO breadxp_v2.audit_log(actor_account_id,action,entity_type,entity_id,details)
+           VALUES(NULL,'STORE_ORDER_PAYMENT_REVIEWED','order',$1,$2::jsonb)`,
+          [String(found.rows[0].id),JSON.stringify({status:paymentStatus,providerReference:reference||null,actor:user.username})]
+        );
+        return {id:Number(found.rows[0].id),paymentStatus};
+      });
+      return sendJson(res,200,{ok:true,order:result});
     }
     if (method === 'GET' && route === '/api/store/products') {
       const result = await getPool().query(`

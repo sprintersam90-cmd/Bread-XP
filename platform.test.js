@@ -28,7 +28,7 @@ async function login(username,password){
 before(async()=>{
   const port=await freePort(); base=`http://127.0.0.1:${port}`;
   dataDir=fs.mkdtempSync(path.join(os.tmpdir(),'bread-xp-test-'));
-  child=spawn(process.execPath,['server.js'],{cwd:path.resolve(__dirname,'..'),env:{...process.env,PORT:String(port),BREAD_XP_DATA_DIR:dataDir},stdio:'ignore'});
+  child=spawn(process.execPath,['server.js'],{cwd:__dirname,env:{...process.env,PORT:String(port),BREAD_XP_DATA_DIR:dataDir},stdio:'ignore'});
   let ready=false;
   for(let i=0;i<60;i++){
     try{const r=await fetch(base+'/api/health');if(r.ok){ready=true;break;}}catch{}

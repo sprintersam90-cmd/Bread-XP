@@ -55,7 +55,7 @@ test('Neon sessions persist across requests, expire, revoke, and respect account
 
     const expiring = await createSession(accountId, 3600);
     sessions.push(expiring.token);
-    await pool.query("UPDATE sessions SET expires_at = now() - interval '1 minute' WHERE id_hash = $1", [
+    await pool.query("UPDATE sessions SET created_at = now() - interval '2 hours', expires_at = now() - interval '1 minute' WHERE id_hash = $1", [
       require('../repositories/sessions').hashSessionToken(expiring.token)
     ]);
     assert.equal(await findSession(expiring.token), null, 'expired session must be rejected');

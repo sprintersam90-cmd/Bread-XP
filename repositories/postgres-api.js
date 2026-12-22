@@ -95,6 +95,12 @@ async function handlePostgresApi(req, res, url) {
       const deliveryAddress = clean(input.deliveryAddress);
       const deliveryZoneId = input.deliveryZoneId ? Number(input.deliveryZoneId) : null;
       const collectionPointId = input.collectionPointId ? Number(input.collectionPointId) : null;
+      if (deliveryZoneId !== null && (!Number.isSafeInteger(deliveryZoneId) || deliveryZoneId < 1)) {
+        throw Object.assign(new Error('Choose a valid delivery area.'), { status:400 });
+      }
+      if (collectionPointId !== null && (!Number.isSafeInteger(collectionPointId) || collectionPointId < 1)) {
+        throw Object.assign(new Error('Choose a valid collection point.'), { status:400 });
+      }
       const paymentMethod = clean(input.paymentMethod);
       if (customerName.length < 2 || customerName.length > 100) {
         throw Object.assign(new Error('Enter your name (2 to 100 characters).'), { status:400 });
@@ -134,6 +140,14 @@ async function handlePostgresApi(req, res, url) {
       const result = await withTransaction(async client => {
         let zone = null;
         let point = null;
+        if (fulfilmentType === 'delivery' && !deliveryZoneId) {
+          const activeZones = await client.query(
+            'SELECT EXISTS(SELECT 1 FROM breadxp_v2.delivery_zones WHERE is_active=TRUE) AS configured'
+          );
+          if (activeZones.rows[0].configured) {
+            throw Object.assign(new Error('Choose your delivery area.'), { status:400 });
+          }
+        }
         if (fulfilmentType === 'delivery' && deliveryZoneId) {
           const found = await client.query(
             'SELECT id, fee_pesewas FROM breadxp_v2.delivery_zones WHERE id=$1 AND is_active=TRUE FOR SHARE',

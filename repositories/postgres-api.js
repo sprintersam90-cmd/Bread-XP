@@ -87,8 +87,10 @@ async function handlePostgresApi(req, res, url) {
     if (method === 'POST' && route === '/api/store/orders') {
       const input = await readBody(req);
       const customerName = clean(input.customerName);
-      const rawPhone = normalizePhone(input.phone).replace(/^\\+/, '');
-      const phone = /^0\\d{9}$/.test(rawPhone) ? '233' + rawPhone.slice(1) : rawPhone;
+      const rawPhone = normalizePhone(input.phone).split('+').join('');
+      const phone = rawPhone.length === 10 && rawPhone[0] === '0'
+        ? '233' + rawPhone.slice(1)
+        : rawPhone;
       const fulfilmentType = clean(input.fulfilmentType);
       const deliveryAddress = clean(input.deliveryAddress);
       const deliveryZoneId = input.deliveryZoneId ? Number(input.deliveryZoneId) : null;
@@ -97,7 +99,7 @@ async function handlePostgresApi(req, res, url) {
       if (customerName.length < 2 || customerName.length > 100) {
         throw Object.assign(new Error('Enter your name (2 to 100 characters).'), { status:400 });
       }
-      if (!/^233\\d{9}$/.test(phone)) {
+      if (phone.length !== 12 || !phone.startsWith('233') || [...phone].some(char => char < '0' || char > '9')) {
         throw Object.assign(new Error('Enter a valid Ghanaian phone number.'), { status:400 });
       }
       if (!['delivery','collection'].includes(fulfilmentType)) {

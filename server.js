@@ -7,6 +7,14 @@ const crypto = require('node:crypto');
 const { checkDatabase } = require('./db');
 const { URL } = require('node:url');
 const ROOT = __dirname, PUBLIC = path.join(ROOT, 'public'), DATA_DIR = process.env.BREAD_XP_DATA_DIR || path.join(ROOT, 'data');
+// Fail closed: this prototype still uses JSON as its operational store. Never expose
+// demo credentials or non-persistent sessions from a production deployment.
+if (process.env.NODE_ENV === 'production' && process.env.BREAD_XP_STORAGE !== 'postgres') {
+  throw new Error('Unsafe deployment blocked: PostgreSQL route migration is incomplete. Set BREAD_XP_STORAGE=postgres only after the complete DB-backed server is implemented and verified.');
+}
+if (process.env.NODE_ENV === 'production' && !process.env.BREAD_XP_ENCRYPTION_KEY) {
+  throw new Error('Unsafe deployment blocked: BREAD_XP_ENCRYPTION_KEY is required.');
+}
 const DB_FILE = path.join(DATA_DIR, 'bread-xp.json');
 const PORT = Number(process.env.PORT || 3000);
 fs.mkdirSync(DATA_DIR, { recursive: true });

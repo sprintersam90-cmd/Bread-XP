@@ -430,7 +430,7 @@ async function handlePostgresApi(req, res, url) {
         createdAt:row.created_at
       }))});
     }
-    const orderStatusRoute = route.match(/^\\/api\\/store\\/admin\\/orders\\/(\\d+)\\/status$/);
+    const orderStatusRoute = route.match(/^\/api\/store\/admin\/orders\/(\d+)\/status$/);
     if (method === 'POST' && orderStatusRoute) {
       const user = requireRole(await actor(req), ['founder']);
       const input = await readBody(req), nextStatus = clean(input.status);
@@ -476,7 +476,7 @@ async function handlePostgresApi(req, res, url) {
       });
       return sendJson(res,200,{ok:true,order:result});
     }
-    const orderPaymentRoute = route.match(/^\\/api\\/store\\/admin\\/orders\\/(\\d+)\\/payment$/);
+    const orderPaymentRoute = route.match(/^\/api\/store\/admin\/orders\/(\d+)\/payment$/);
     if (method === 'POST' && orderPaymentRoute) {
       const user = requireRole(await actor(req), ['founder','finance_admin']);
       const input=await readBody(req), paymentStatus=clean(input.status);

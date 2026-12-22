@@ -53,6 +53,13 @@ test('Neon sessions persist across requests, expire, revoke, and respect account
     assert.equal(await revokeAccountSessions(accountId), 1);
     assert.equal(await findSession(second.token), null);
 
+    const expiring = await createSession(accountId, 3600);
+    sessions.push(expiring.token);
+    await pool.query("UPDATE sessions SET expires_at = now() - interval '1 minute' WHERE id_hash = $1", [
+      require('../repositories/sessions').hashSessionToken(expiring.token)
+    ]);
+    assert.equal(await findSession(expiring.token), null, 'expired session must be rejected');
+
     await assert.rejects(createSession(accountId, 30), /between one minute and thirty days/);
   } finally {
     await pool.query('DELETE FROM sessions WHERE account_id=$1', [accountId]);

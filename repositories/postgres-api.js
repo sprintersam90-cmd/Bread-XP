@@ -87,7 +87,8 @@ async function handlePostgresApi(req, res, url) {
     if (method === 'POST' && route === '/api/store/orders') {
       const input = await readBody(req);
       const customerName = clean(input.customerName);
-      const phone = normalizePhone(input.phone).replace(/^\\+/, '');
+      const rawPhone = normalizePhone(input.phone).replace(/^\\+/, '');
+      const phone = /^0\\d{9}$/.test(rawPhone) ? '233' + rawPhone.slice(1) : rawPhone;
       const fulfilmentType = clean(input.fulfilmentType);
       const deliveryAddress = clean(input.deliveryAddress);
       const deliveryZoneId = input.deliveryZoneId ? Number(input.deliveryZoneId) : null;
@@ -96,7 +97,7 @@ async function handlePostgresApi(req, res, url) {
       if (customerName.length < 2 || customerName.length > 100) {
         throw Object.assign(new Error('Enter your name (2 to 100 characters).'), { status:400 });
       }
-      if (!/^(0\\d{9}|233\\d{9})$/.test(phone)) {
+      if (!/^233\\d{9}$/.test(phone)) {
         throw Object.assign(new Error('Enter a valid Ghanaian phone number.'), { status:400 });
       }
       if (!['delivery','collection'].includes(fulfilmentType)) {
@@ -175,6 +176,9 @@ async function handlePostgresApi(req, res, url) {
           subtotal += lineTotal;
           items.push({ productId:Number(product.id), name:product.name, unitPrice, quantity, lineTotal });
         }
+        // Serialize first-order checks for this customer so two simultaneous checkouts
+        // cannot both be marked as the customer's first purchase.
+        await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [phoneHash]);
         const previous = await client.query(
           `SELECT EXISTS(
              SELECT 1 FROM breadxp_v2.orders
@@ -186,7 +190,7 @@ async function handlePostgresApi(req, res, url) {
         const deliveryFee = zone ? Number(zone.fee_pesewas) : 0;
         const total = subtotal + deliveryFee;
         const needsReview = fulfilmentType === 'delivery' && !zone;
-        const orderCode = 'BW-' + new Date().toISOString().slice(0,10).replace(/-/g,'') + '-' + crypto.randomBytes(3).toString('hex').toUpperCase();
+        const orderCode = 'BW-' + new Date().toISOString().slice(0,10).replace(/-/g,'') + '-' + crypto.randomBytes(6).toString('hex').toUpperCase();
         const inserted = await client.query(
           `INSERT INTO breadxp_v2.orders
              (order_code, account_id, customer_name, customer_phone_ciphertext,

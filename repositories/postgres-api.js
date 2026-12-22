@@ -74,6 +74,61 @@ async function handlePostgresApi(req, res, url) {
       const user = requireRole(await actor(req), ['player','founder','verification_admin','support_admin','finance_admin','distributor']);
       return sendJson(res, 200, await getPlatformState(user));
     }
+    const inventoryRoute = route.match(/^\\/api\\/store\\/admin\\/products\\/(\\d+)\\/inventory$/);
+    if (method === 'POST' && inventoryRoute) {
+      const user = requireRole(await actor(req), ['founder']);
+      const productId = Number(inventoryRoute[1]);
+      const input = await readBody(req);
+      const onHand = Number(input.onHand);
+      const pricePesewas = input.pricePesewas === undefined ? null : Number(input.pricePesewas);
+      const isAvailable = input.isAvailable;
+      if (!Number.isSafeInteger(onHand) || onHand < 0 || onHand > 1000000) {
+        throw Object.assign(new Error('Stock quantity must be a whole number from 0 to 1,000,000.'), { status:400 });
+      }
+      if (pricePesewas !== null && (!Number.isSafeInteger(pricePesewas) || pricePesewas < 1 || pricePesewas > 100000000)) {
+        throw Object.assign(new Error('Price must be a positive amount in pesewas.'), { status:400 });
+      }
+      if (typeof isAvailable !== 'boolean') {
+        throw Object.assign(new Error('Choose whether this product should be available.'), { status:400 });
+      }
+      const updated = await withTransaction(async client => {
+        const current = await client.query(
+          'SELECT id, name, price_pesewas, is_available, on_hand, reserved FROM breadxp_v2.products WHERE id=$1 FOR UPDATE',
+          [productId]
+        );
+        if (!current.rowCount) throw Object.assign(new Error('Product not found.'), { status:404 });
+        const before = current.rows[0];
+        const nextPrice = pricePesewas === null
+          ? (before.price_pesewas === null ? null : Number(before.price_pesewas))
+          : pricePesewas;
+        if (onHand < Number(before.reserved)) {
+          throw Object.assign(new Error('Stock cannot be lower than quantities already reserved for open orders.'), { status:409 });
+        }
+        if (isAvailable && (nextPrice === null || nextPrice < 1 || onHand - Number(before.reserved) < 1)) {
+          throw Object.assign(new Error('Set a price and ensure at least one unreserved unit is in stock before making this product available.'), { status:409 });
+        }
+        const saved = await client.query(
+          'UPDATE breadxp_v2.products SET on_hand=$2, price_pesewas=$3, is_available=$4 WHERE id=$1 RETURNING id, slug, name, price_pesewas, is_available, on_hand, reserved',
+          [productId, onHand, nextPrice, isAvailable]
+        );
+        await client.query(
+          `INSERT INTO breadxp_v2.audit_log (actor_account_id, action, entity_type, entity_id, details)
+           VALUES (NULL,'STORE_INVENTORY_UPDATED','product',$1,$2::jsonb)`,
+          [String(productId), JSON.stringify({
+            actorId:String(user.id), actorRole:user.role,
+            before:{pricePesewas:before.price_pesewas === null ? null : Number(before.price_pesewas),isAvailable:before.is_available,onHand:Number(before.on_hand),reserved:Number(before.reserved)},
+            after:{pricePesewas:saved.rows[0].price_pesewas === null ? null : Number(saved.rows[0].price_pesewas),isAvailable:saved.rows[0].is_available,onHand:Number(saved.rows[0].on_hand),reserved:Number(saved.rows[0].reserved)}
+          })]
+        );
+        return saved.rows[0];
+      });
+      return sendJson(res, 200, { ok:true, product:{
+        id:Number(updated.id), slug:updated.slug, name:updated.name,
+        pricePesewas:updated.price_pesewas === null ? null : Number(updated.price_pesewas),
+        isAvailable:updated.is_available, onHand:Number(updated.on_hand), reserved:Number(updated.reserved),
+        availableQuantity:Number(updated.on_hand)-Number(updated.reserved)
+      }});
+    }
     if (method === 'GET' && route === '/api/store/options') {
       const [zones, points] = await Promise.all([
         getPool().query('SELECT id, name, fee_pesewas FROM breadxp_v2.delivery_zones WHERE is_active = TRUE ORDER BY name'),

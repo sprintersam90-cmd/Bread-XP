@@ -1,5 +1,5 @@
 name: Neon integration tests
-# Retry after the development database secret was updated.
+# Verify the corrected development database secret.
 
 on:
   workflow_dispatch:

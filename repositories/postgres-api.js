@@ -131,13 +131,67 @@ async function handlePostgresApi(req, res, url) {
     }
     if (method === 'GET' && route === '/api/store/options') {
       const [zones, points] = await Promise.all([
-        getPool().query('SELECT id, name, fee_pesewas FROM breadxp_v2.delivery_zones WHERE is_active = TRUE ORDER BY name'),
-        getPool().query('SELECT id, name, location_description FROM breadxp_v2.collection_points WHERE is_active = TRUE ORDER BY name')
+        getPool().query('SELECT id, name, fee_pesewas FROM breadxp_v2.delivery_zones WHERE is_active=TRUE ORDER BY fee_pesewas,name'),
+        getPool().query('SELECT id, name, location_description FROM breadxp_v2.collection_points WHERE is_active=TRUE ORDER BY name')
       ]);
-      return sendJson(res, 200, {
-        deliveryZones: zones.rows.map(row => ({ id:Number(row.id), name:row.name, feePesewas:Number(row.fee_pesewas) })),
-        collectionPoints: points.rows.map(row => ({ id:Number(row.id), name:row.name, locationDescription:row.location_description }))
+      const rawPhone = normalizePhone(url.searchParams.get('phone') || '').replace(/\\+/g, '');
+      const phone = rawPhone.length === 10 && rawPhone[0] === '0' ? '233' + rawPhone.slice(1) : rawPhone;
+      let suggestedCollectionPoints = [];
+      if (/^233\\d{9}$/.test(phone)) {
+        const suggestions = await getPool().query(
+          `SELECT id,suggested_name,location_description,fee_pesewas FROM breadxp_v2.collection_point_suggestions
+            WHERE customer_phone_lookup_hash=$1 AND status='approved' ORDER BY created_at DESC`, [lookupHash(phone)]
+        );
+        suggestedCollectionPoints = suggestions.rows.map(row=>({id:Number(row.id),name:row.suggested_name,locationDescription:row.location_description,feePesewas:Number(row.fee_pesewas)}));
+      }
+      return sendJson(res,200,{
+        deliveryZones:zones.rows.map(row=>({id:Number(row.id),name:row.name,feePesewas:Number(row.fee_pesewas)})),
+        collectionPoints:points.rows.map(row=>({id:Number(row.id),name:row.name,locationDescription:row.location_description})),
+        suggestedCollectionPoints,
+        deliveryRounds:[{id:'morning',label:'Morning delivery'},{id:'evening',label:'Evening delivery'}]
       });
+    }
+    if (method === 'POST' && route === '/api/store/collection-suggestions') {
+      const input=await readBody(req),customerName=clean(input.customerName);
+      const rawPhone=normalizePhone(input.phone).replace(/\\+/g,'');
+      const phone=rawPhone.length===10&&rawPhone[0]==='0'?'233'+rawPhone.slice(1):rawPhone;
+      const suggestedName=clean(input.suggestedName),locationDescription=clean(input.locationDescription),deliveryRound=clean(input.deliveryRound);
+      if(customerName.length<2||customerName.length>100||!/^233\\d{9}$/.test(phone)||suggestedName.length<2||locationDescription.length<5||!['morning','evening'].includes(deliveryRound))
+        throw Object.assign(new Error('Enter your name, valid Ghanaian phone number, suggested point, directions and delivery round.'),{status:400});
+      const saved=await getPool().query(
+        `INSERT INTO breadxp_v2.collection_point_suggestions
+         (customer_name,customer_phone_ciphertext,customer_phone_lookup_hash,suggested_name,location_description,delivery_round)
+         VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
+        [customerName,encryptSensitive(phone),lookupHash(phone),suggestedName,locationDescription,deliveryRound]
+      );
+      await getPool().query(
+        `INSERT INTO breadxp_v2.audit_log (actor_account_id,action,entity_type,entity_id,details)
+         VALUES (NULL,'STORE_COLLECTION_POINT_SUGGESTED','collection_point_suggestion',$1,$2::jsonb)`,
+        [String(saved.rows[0].id),JSON.stringify({deliveryRound})]
+      );
+      return sendJson(res,201,{ok:true,suggestion:{id:Number(saved.rows[0].id),status:'pending'}});
+    }
+    if (method === 'GET' && route === '/api/store/admin/collection-suggestions') {
+      requireRole(await actor(req),['founder','operations_admin']);
+      const result=await getPool().query(
+        `SELECT id,customer_name,suggested_name,location_description,delivery_round,status,fee_pesewas,created_at
+         FROM breadxp_v2.collection_point_suggestions ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END,created_at DESC LIMIT 200`
+      );
+      return sendJson(res,200,{suggestions:result.rows.map(row=>({id:Number(row.id),customerName:row.customer_name,name:row.suggested_name,locationDescription:row.location_description,deliveryRound:row.delivery_round,status:row.status,feePesewas:row.fee_pesewas===null?null:Number(row.fee_pesewas),createdAt:row.created_at}))});
+    }
+    const suggestionReview=route.match(/^\\/api\\/store\\/admin\\/collection-suggestions\\/(\\d+)\\/decision$/);
+    if(method==='POST'&&suggestionReview){
+      const user=requireRole(await actor(req),['founder','operations_admin']);
+      const input=await readBody(req),decision=clean(input.decision),feePesewas=Number(input.feePesewas);
+      if(!['approve','reject'].includes(decision)||(decision==='approve'&&(!Number.isSafeInteger(feePesewas)||feePesewas<0||feePesewas>10000000)))
+        throw Object.assign(new Error('Choose approval or rejection and enter a valid fee in pesewas.'),{status:400});
+      const result=await getPool().query(
+        `UPDATE breadxp_v2.collection_point_suggestions SET status=$2,fee_pesewas=$3,reviewed_by=$4,reviewed_at=now()
+         WHERE id=$1 AND status='pending' RETURNING id,status,fee_pesewas`,
+        [Number(suggestionReview[1]),decision==='approve'?'approved':'rejected',decision==='approve'?feePesewas:null,String(user.id)]
+      );
+      if(!result.rowCount)throw Object.assign(new Error('Pending suggestion not found.'),{status:404});
+      return sendJson(res,200,{ok:true,suggestion:{id:Number(result.rows[0].id),status:result.rows[0].status,feePesewas:result.rows[0].fee_pesewas===null?null:Number(result.rows[0].fee_pesewas)}});
     }
     if (method === 'POST' && route === '/api/store/orders') {
       const input = await readBody(req);
@@ -150,6 +204,10 @@ async function handlePostgresApi(req, res, url) {
       const deliveryAddress = clean(input.deliveryAddress);
       const deliveryZoneId = input.deliveryZoneId ? Number(input.deliveryZoneId) : null;
       const collectionPointId = input.collectionPointId ? Number(input.collectionPointId) : null;
+      const collectionSuggestionId = input.collectionSuggestionId ? Number(input.collectionSuggestionId) : null;
+      const deliveryRound = clean(input.deliveryRound);
+      if (!['morning','evening'].includes(deliveryRound)) throw Object.assign(new Error('Choose a morning or evening delivery round.'),{status:400});
+      if (collectionSuggestionId !== null && (!Number.isSafeInteger(collectionSuggestionId)||collectionSuggestionId<1)) throw Object.assign(new Error('Choose a valid suggested collection point.'),{status:400});
       if (deliveryZoneId !== null && (!Number.isSafeInteger(deliveryZoneId) || deliveryZoneId < 1)) {
         throw Object.assign(new Error('Choose a valid delivery area.'), { status:400 });
       }
@@ -169,9 +227,8 @@ async function handlePostgresApi(req, res, url) {
       if (fulfilmentType === 'delivery' && deliveryAddress.length < 5) {
         throw Object.assign(new Error('Enter a delivery address or a clear campus/hostel landmark.'), { status:400 });
       }
-      if (fulfilmentType === 'collection' && !collectionPointId) {
-        throw Object.assign(new Error('Choose an available collection point.'), { status:400 });
-      }
+      if (fulfilmentType === 'collection' && Boolean(collectionPointId) === Boolean(collectionSuggestionId)) throw Object.assign(new Error('Choose one official collection point or one approved suggested point.'),{status:400});
+      if (fulfilmentType === 'delivery' && (collectionPointId || collectionSuggestionId)) throw Object.assign(new Error('Do not select a collection point for doorstep delivery.'),{status:400});
       if (!['momo','cash'].includes(paymentMethod)) {
         throw Object.assign(new Error('Choose Mobile Money or cash.'), { status:400 });
       }
@@ -195,6 +252,7 @@ async function handlePostgresApi(req, res, url) {
       const result = await withTransaction(async client => {
         let zone = null;
         let point = null;
+        let suggestedPoint = null;
         if (fulfilmentType === 'delivery' && !deliveryZoneId) {
           const activeZones = await client.query(
             'SELECT EXISTS(SELECT 1 FROM breadxp_v2.delivery_zones WHERE is_active=TRUE) AS configured'
@@ -211,13 +269,19 @@ async function handlePostgresApi(req, res, url) {
           if (!found.rowCount) throw Object.assign(new Error('That delivery area is no longer available.'), { status:409 });
           zone = found.rows[0];
         }
-        if (fulfilmentType === 'collection') {
-          const found = await client.query(
-            'SELECT id FROM breadxp_v2.collection_points WHERE id=$1 AND is_active=TRUE FOR SHARE',
-            [collectionPointId]
+        if (fulfilmentType === 'collection' && collectionPointId) {
+          const found=await client.query('SELECT id FROM breadxp_v2.collection_points WHERE id=$1 AND is_active=TRUE FOR SHARE',[collectionPointId]);
+          if(!found.rowCount)throw Object.assign(new Error('That collection point is no longer available.'),{status:409});
+          point=found.rows[0];
+        }
+        if (fulfilmentType === 'collection' && collectionSuggestionId) {
+          const found=await client.query(
+            `SELECT id,suggested_name,location_description,fee_pesewas FROM breadxp_v2.collection_point_suggestions
+             WHERE id=$1 AND customer_phone_lookup_hash=$2 AND status='approved' FOR SHARE`,
+            [collectionSuggestionId,phoneHash]
           );
-          if (!found.rowCount) throw Object.assign(new Error('That collection point is no longer available.'), { status:409 });
-          point = found.rows[0];
+          if(!found.rowCount)throw Object.assign(new Error('This suggested point is not approved for this phone number yet.'),{status:409});
+          suggestedPoint=found.rows[0];
         }
         const productIds = [...quantities.keys()].sort((a,b) => a-b);
         const locked = await client.query(
@@ -258,23 +322,23 @@ async function handlePostgresApi(req, res, url) {
            ) AS has_previous_order`,
           [phoneHash]
         );
-        const deliveryFee = zone ? Number(zone.fee_pesewas) : 0;
+        const deliveryFee = zone ? Number(zone.fee_pesewas) : suggestedPoint ? Number(suggestedPoint.fee_pesewas) : 0;
         const total = subtotal + deliveryFee;
         const needsReview = fulfilmentType === 'delivery' && !zone;
         const orderCode = 'BW-' + new Date().toISOString().slice(0,10).replace(/-/g,'') + '-' + crypto.randomBytes(6).toString('hex').toUpperCase();
         const inserted = await client.query(
           `INSERT INTO breadxp_v2.orders
-             (order_code, account_id, customer_name, customer_phone_ciphertext,
-              customer_phone_lookup_hash, fulfilment_type, delivery_zone_id,
-              delivery_address, collection_point_id, payment_method, payment_status,
-              fulfilment_status, subtotal_pesewas, delivery_fee_pesewas, total_pesewas,
-              first_purchase_eligible, updated_at)
-           VALUES ($1,NULL,$2,$3,$4,$5,$6,$7,$8,$9,'pending',$10,$11,$12,$13,$14,now())
-           RETURNING id, order_code, fulfilment_status, payment_status`,
-          [orderCode, customerName, phoneCiphertext, phoneHash, fulfilmentType,
-           zone?.id || null, fulfilmentType === 'delivery' ? deliveryAddress : null,
-           point?.id || null, paymentMethod, needsReview ? 'under_review' : 'placed',
-           subtotal, deliveryFee, total, !previous.rows[0].has_previous_order]
+             (order_code,account_id,customer_name,customer_phone_ciphertext,customer_phone_lookup_hash,
+              fulfilment_type,delivery_zone_id,delivery_address,collection_point_id,collection_suggestion_id,
+              suggested_collection_location,delivery_round,quote_status,payment_method,payment_status,
+              fulfilment_status,subtotal_pesewas,delivery_fee_pesewas,total_pesewas,first_purchase_eligible,updated_at)
+           VALUES ($1,NULL,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'pending',$14,$15,$16,$17,$18,now())
+           RETURNING id,order_code,fulfilment_status,payment_status`,
+          [orderCode,customerName,phoneCiphertext,phoneHash,fulfilmentType,zone?.id||null,
+           fulfilmentType==='delivery'?deliveryAddress:null,point?.id||null,suggestedPoint?.id||null,
+           suggestedPoint?suggestedPoint.suggested_name+' — '+suggestedPoint.location_description:null,
+           deliveryRound,suggestedPoint?'accepted':'not_required',paymentMethod,
+           needsReview?'under_review':'placed',subtotal,deliveryFee,total,!previous.rows[0].has_previous_order]
         );
         const order = inserted.rows[0];
         for (const item of items) {
@@ -298,7 +362,8 @@ async function handlePostgresApi(req, res, url) {
           `INSERT INTO breadxp_v2.audit_log (actor_account_id, action, entity_type, entity_id, details)
            VALUES (NULL,'STORE_ORDER_PLACED','order',$1,$2::jsonb)`,
           [String(order.id), JSON.stringify({
-            orderCode, fulfilmentType, paymentMethod, itemCount:items.length,
+            orderCode, fulfilmentType, deliveryRound, paymentMethod, itemCount:items.length,
+            collectionPointId:point?.id||null, collectionSuggestionId:suggestedPoint?.id||null,
             quantities:items.map(item => ({productId:item.productId,quantity:item.quantity})),
             subtotalPesewas:subtotal, deliveryFeePesewas:deliveryFee,
             deliveryFeePending:needsReview, totalPesewas:total,
@@ -312,6 +377,8 @@ async function handlePostgresApi(req, res, url) {
           subtotalPesewas:subtotal,
           deliveryFeePesewas:deliveryFee,
           deliveryFeePending:needsReview,
+          deliveryRound,
+          collectionLocation:suggestedPoint?suggestedPoint.suggested_name:point?'Official collection point':null,
           totalPesewas:total,
           itemCount:items.length
         };

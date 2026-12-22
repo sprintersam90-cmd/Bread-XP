@@ -90,3 +90,45 @@ test('Founder pause blocks new referral submissions',async()=>{
   assert.equal(blocked.status,423);
   await request('/api/founder/pause',{method:'POST',cookie:founder,body:{paused:false}});
 });
+
+
+test('new player can register, receive unique codes, and access a clean account',async()=>{
+  const registered=await request('/api/register',{method:'POST',body:{
+    firstName:'Demo',username:'InvestorPlayer',phone:'0209998100',
+    campus:'Cape Coast Technical University',password:'DemoPlayer2027!',
+    invitationCode:'INV-SHADOW'
+  }});
+  assert.equal(registered.status,201,JSON.stringify(registered.data));
+  assert.ok(registered.data.playerId);
+  assert.equal(registered.data.otpRequiredInProduction,true);
+  const cookie=registered.setCookie.split(';')[0];
+  const state=await request('/api/state',{cookie});
+  assert.equal(state.status,200);
+  assert.equal(state.data.user.role,'player');
+  assert.equal(state.data.player.lifetimeXP,0);
+  assert.equal(state.data.player.seasonalXP,0);
+  assert.equal(state.data.player.verifiedReferrals,0);
+  assert.ok(state.data.player.referralCode);
+  assert.ok(state.data.player.invitationCode);
+  assert.equal(state.data.player.invitedByPlayerId,'BP-0001');
+});
+
+test('role dashboards expose only the functions assigned to each role',async()=>{
+  const player=await request('/api/state',{cookie:await login('shadowx','Player2027!')});
+  const finance=await request('/api/state',{cookie:await login('finance','Finance2027!')});
+  const support=await request('/api/state',{cookie:await login('support','Support2027!')});
+  const founder=await request('/api/state',{cookie:await login('founder','Rise2027!')});
+  assert.equal(player.status,200);
+  assert.equal(player.data.user.role,'player');
+  assert.equal(player.data.users.length,0);
+  assert.equal(player.data.audit,undefined);
+  assert.equal(finance.data.user.role,'finance_admin');
+  assert.ok(Array.isArray(finance.data.paymentBatches));
+  assert.equal(finance.data.users.length,0);
+  assert.equal(support.data.user.role,'support_admin');
+  assert.ok(Array.isArray(support.data.suspensions));
+  assert.equal(support.data.paymentBatches.length,0);
+  assert.equal(founder.data.user.role,'founder');
+  assert.ok(founder.data.users.length>=5);
+  assert.ok(Array.isArray(founder.data.audit));
+});

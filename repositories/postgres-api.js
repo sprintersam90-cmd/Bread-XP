@@ -662,6 +662,41 @@ async function handlePostgresApi(req, res, url) {
       });
       return sendJson(res,201,{ok:true,record:{id,grossProfit:gross,referralCommissions:commissions,operatingCosts:costs,contribution,allocation,at:new Date().toISOString(),createdBy:user.id}});
     }
+
+    if(method==='POST'&&route==='/api/founder/approve-champions'){
+      const user=requireRole(await actor(req),['founder']);
+      const awards=await withTransaction(async client=>{
+        const season=await client.query("SELECT id,ends_at FROM seasons WHERE status='closed_pending_approval' ORDER BY starts_at DESC LIMIT 1 FOR UPDATE");
+        if(!season.rowCount)throw Object.assign(new Error('No season is awaiting championship approval.'),{status:404});
+        const pending=await client.query("SELECT COUNT(*)::int AS n FROM referral_submissions WHERE status IN ('pending','disputed') AND purchase_at<=$1",[season.rows[0].ends_at]);
+        if(pending.rows[0].n)throw Object.assign(new Error('Resolve all pending and disputed referrals from this season before certifying champions.'),{status:409});
+        const board=await client.query(
+          "SELECT p.id,p.gaming_username,ss.seasonal_xp FROM player_season_stats ss JOIN players p ON p.id=ss.player_id WHERE ss.season_id=$1 AND p.status='active' ORDER BY ss.seasonal_xp DESC,ss.last_xp_reached_at ASC,p.created_at ASC",
+          [season.rows[0].id]);
+        const reserve=await client.query("SELECT COALESCE(SUM(reserve_allocation),0)::numeric AS total FROM prize_contributions");
+        const used=await client.query("SELECT COALESCE(SUM(award_value),0)::numeric AS total FROM championship_awards WHERE status IN ('claimable','claimed','held')");
+        const available=Math.max(0,Number(reserve.rows[0].total)-Number(used.rows[0].total));
+        const tiers=[{name:'Veteran',min:500,max:999,rate:.10},{name:'Master',min:1000,max:1999,rate:.15},{name:'Grandmaster',min:2000,max:2999,rate:.20},{name:'Mythic',min:3000,max:Infinity,rate:.25}];
+        const overall=board.rows[0]||null,selected=[];
+        for(const tier of tiers){
+          const eligible=board.rows.filter(p=>p.seasonal_xp>=tier.min&&p.seasonal_xp<=tier.max&&p.id!==overall?.id);
+          if(eligible[0])selected.push({category:tier.name,player:eligible[0],rate:tier.rate});
+        }
+        if(overall)selected.push({category:'Overall',player:overall,rate:.30});
+        const created=[];
+        for(const award of selected){
+          const amount=Number((available*award.rate).toFixed(2));
+          const id='AWD_'+crypto.randomBytes(8).toString('hex');
+          await client.query("INSERT INTO championship_awards(id,season_id,player_id,category,award_value,status) VALUES($1,$2,$3,$4,$5,'claimable')",[id,season.rows[0].id,award.player.id,award.category,amount]);
+          await client.query("INSERT INTO notifications(id,player_id,channel,category,message) VALUES($1,$2,'in_app','champion',$3)",['N_'+crypto.randomBytes(8).toString('hex'),award.player.id,'Founder approved your '+award.category+' Champion award: GH₵'+amount.toFixed(2)+'.']);
+          created.push({id,category:award.category,playerId:award.player.id,playerName:award.player.gaming_username,seasonalXP:award.player.seasonal_xp,amount,status:'claimable'});
+        }
+        await client.query("UPDATE seasons SET status='certified',founder_approved_at=now() WHERE id=$1",[season.rows[0].id]);
+        await client.query("INSERT INTO audit_logs(id,actor_account_id,actor_role,action,target_type,target_id,details) VALUES($1,$2,$3,'CHAMPIONS_CERTIFIED','season',$4,$5::jsonb)",['AUD_'+crypto.randomBytes(8).toString('hex'),user.id,user.role,season.rows[0].id,JSON.stringify({awards:created,availableReserve:available})]);
+        return created;
+      });
+      return sendJson(res,200,{ok:true,awards});
+    }
     if(method==='POST'&&route==='/api/founder/season'){
       const user=requireRole(await actor(req),['founder']),input=await readBody(req),name=clean(input.name),start=new Date(input.startAt||Date.now()),end=new Date(input.endAt);
       if(name.length<2||!Number.isFinite(start.getTime())||!Number.isFinite(end.getTime())||end<=start)throw Object.assign(new Error('Provide a season name and valid start and end dates.'),{status:400});

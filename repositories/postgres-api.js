@@ -231,7 +231,7 @@ async function handlePostgresApi(req, res, url) {
     if (method === 'POST' && route === '/api/store/orders') {
       const input = await readBody(req);
       const customerName = clean(input.customerName);
-      const rawPhone = normalizePhone(input.phone).split('+').join('');
+      const rawPhone = normalizePhone(input.phone).replace(/\\+/g,'');
       const phone = rawPhone.length === 10 && rawPhone[0] === '0'
         ? '233' + rawPhone.slice(1)
         : rawPhone;

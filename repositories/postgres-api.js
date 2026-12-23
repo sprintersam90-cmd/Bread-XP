@@ -87,7 +87,7 @@ async function handlePostgresApi(req, res, url) {
         input.ambassadorId = found.rows[0]?.id || '';
       }
       const result = await submitReferral(input, user);
-      return sendJson(res, 201, {ok:true, referral:result, disputed:Boolean(result.disputed)});
+      return sendJson(res, 201, {ok:true, referral:result, disputed:Boolean(result.disputed), disputeId:result.disputeGroupId || null});
     }
     const referralDecisionRoute = route.match(/^\/api\/referrals\/([^/]+)\/decision$/);
     if (method === 'POST' && referralDecisionRoute) {

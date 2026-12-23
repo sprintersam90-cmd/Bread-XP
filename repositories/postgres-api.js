@@ -579,6 +579,115 @@ async function handlePostgresApi(req, res, url) {
          WHERE p.status='active' ORDER BY "seasonalXP" DESC LIMIT 10`);
       return sendJson(res, 200, {season:season.rows[0]||null, players:players.rows[0].count, verified:verified.rows[0].count, leaderboard:board.rows, ranks:[{name:'Rookie',min:0},{name:'Veteran',min:500},{name:'Master',min:1000},{name:'Grandmaster',min:2000},{name:'Mythic',min:3000}]});
     }
+
+    if (method === 'POST' && route === '/api/founder/pause') {
+      const user=requireRole(await actor(req),['founder']),input=await readBody(req),paused=Boolean(input.paused);
+      await withTransaction(async client=>{
+        await client.query("INSERT INTO system_settings(setting_key,setting_value,changed_by) VALUES('globalPause',$1::jsonb,$2) ON CONFLICT(setting_key) DO UPDATE SET setting_value=EXCLUDED.setting_value,effective_at=now(),changed_by=EXCLUDED.changed_by",[JSON.stringify(paused),user.id]);
+        await client.query("INSERT INTO audit_logs(id,actor_account_id,actor_role,action,target_type,target_id,details) VALUES($1,$2,$3,$4,'programme','globalPause',$5::jsonb)",['AUD_'+crypto.randomBytes(8).toString('hex'),user.id,user.role,paused?'GLOBAL_PAUSE_ENABLED':'GLOBAL_PAUSE_DISABLED',JSON.stringify({paused})]);
+      });
+      return sendJson(res,200,{ok:true,paused});
+    }
+    const playerStatusRoute=route.match(/^\\/api\\/player\\/([^/]+)\\/status$/);
+    if(method==='POST'&&playerStatusRoute){
+      const user=requireRole(await actor(req),['support_admin','founder']),playerId=decodeURIComponent(playerStatusRoute[1]),input=await readBody(req),next=clean(input.status),reason=clean(input.reason),permanent=Boolean(input.permanent);
+      if(!['active','suspended'].includes(next))throw Object.assign(new Error('Invalid player status.'),{status:400});
+      if(permanent&&user.role!=='founder')throw Object.assign(new Error('Only the Founder can permanently ban a player.'),{status:403});
+      if(next==='suspended'&&reason.length<5)throw Object.assign(new Error('Record a clear reason of at least five characters.'),{status:400});
+      const player=await withTransaction(async client=>{
+        const p=await client.query('SELECT id,status FROM players WHERE id=$1 FOR UPDATE',[playerId]);
+        if(!p.rowCount)throw Object.assign(new Error('Player not found.'),{status:404});
+        if(next==='suspended'){
+          if(p.rows[0].status!=='active')throw Object.assign(new Error('Only an active player can be suspended.'),{status:409});
+          const status=permanent?'permanently_banned':'suspended';
+          await client.query('UPDATE players SET status=$2,updated_at=now() WHERE id=$1',[playerId,status]);
+          const sid='SUS_'+crypto.randomBytes(8).toString('hex');
+          await client.query('INSERT INTO suspensions(id,player_id,reason,is_permanent,suspended_by,appeal_deadline) VALUES($1,$2,$3,$4,$5,now()+interval \'7 days\')',[sid,playerId,reason,permanent,user.id]);
+          await client.query('INSERT INTO notifications(id,player_id,channel,category,message) VALUES($1,$2,\'in_app\',\'suspension\',$3)',['N_'+crypto.randomBytes(8).toString('hex'),playerId,permanent?'Your account has been permanently banned by the Founder.':'Your account has been suspended. You may appeal within seven days. Reason: '+reason]);
+          await client.query('INSERT INTO audit_logs(id,actor_account_id,actor_role,action,target_type,target_id,details) VALUES($1,$2,$3,$4,\'player\',$5,$6::jsonb)',['AUD_'+crypto.randomBytes(8).toString('hex'),user.id,user.role,permanent?'PLAYER_PERMANENTLY_BANNED':'PLAYER_SUSPENDED',playerId,JSON.stringify({reason,suspensionId:sid})]);
+          return {id:playerId,status};
+        }
+        if(p.rows[0].status==='permanently_banned')throw Object.assign(new Error('A permanent ban cannot be lifted through ordinary reactivation.'),{status:403});
+        if(p.rows[0].status!=='suspended')throw Object.assign(new Error('Player is not suspended.'),{status:409});
+        await client.query('UPDATE suspensions SET lifted_at=now(),lifted_by=$2 WHERE player_id=$1 AND lifted_at IS NULL',[playerId,user.id]);
+        await client.query("UPDATE players SET status='active',updated_at=now() WHERE id=$1",[playerId]);
+        await client.query("INSERT INTO audit_logs(id,actor_account_id,actor_role,action,target_type,target_id,details) VALUES($1,$2,$3,'PLAYER_REACTIVATED','player',$4,$5::jsonb)",['AUD_'+crypto.randomBytes(8).toString('hex'),user.id,user.role,playerId,JSON.stringify({reason})]);
+        return {id:playerId,status:'active'};
+      });
+      return sendJson(res,200,{ok:true,player});
+    }
+    if(method==='POST'&&route==='/api/appeals'){
+      const user=requireRole(await actor(req),['player']),input=await readBody(req),statement=clean(input.reason);
+      if(statement.length<10||statement.length>5000)throw Object.assign(new Error('Your appeal must contain between 10 and 5,000 characters.'),{status:400});
+      const appeal=await withTransaction(async client=>{
+        const p=await client.query('SELECT id,status FROM players WHERE id=$1 FOR UPDATE',[user.playerId]);
+        if(!p.rowCount||p.rows[0].status!=='suspended')throw Object.assign(new Error('There is no temporary suspension to appeal.'),{status:400});
+        const sus=await client.query('SELECT id,appeal_deadline FROM suspensions WHERE player_id=$1 AND lifted_at IS NULL AND is_permanent=FALSE ORDER BY suspended_at DESC LIMIT 1 FOR UPDATE',[user.playerId]);
+        if(!sus.rowCount||new Date(sus.rows[0].appeal_deadline).getTime()<Date.now())throw Object.assign(new Error('The seven-day appeal window is unavailable or has closed.'),{status:403});
+        const pending=await client.query("SELECT id FROM suspension_appeals WHERE suspension_id=$1 AND status='pending'",[sus.rows[0].id]);
+        if(pending.rowCount)throw Object.assign(new Error('An appeal is already awaiting review.'),{status:409});
+        const id='APL_'+crypto.randomBytes(8).toString('hex');
+        await client.query("INSERT INTO suspension_appeals(id,suspension_id,player_id,statement,status) VALUES($1,$2,$3,$4,'pending')",[id,sus.rows[0].id,user.playerId,statement]);
+        await client.query("INSERT INTO audit_logs(id,actor_account_id,actor_role,action,target_type,target_id,details) VALUES($1,$2,$3,'SUSPENSION_APPEAL_SUBMITTED','player',$4,'{}'::jsonb)",['AUD_'+crypto.randomBytes(8).toString('hex'),user.id,user.role,user.playerId]);
+        return {id,status:'pending'};
+      });
+      return sendJson(res,201,{ok:true,appeal});
+    }
+    const appealDecisionRoute=route.match(/^\\/api\\/appeals\\/([^/]+)\\/decision$/);
+    if(method==='POST'&&appealDecisionRoute){
+      const user=requireRole(await actor(req),['founder','support_admin']),input=await readBody(req),decision=clean(input.decision),note=clean(input.note),appealId=decodeURIComponent(appealDecisionRoute[1]);
+      if(!['uphold','reinstate'].includes(decision))throw Object.assign(new Error('Choose uphold or reinstate.'),{status:400});
+      const appeal=await withTransaction(async client=>{
+        const a=await client.query('SELECT id,player_id,suspension_id,status FROM suspension_appeals WHERE id=$1 FOR UPDATE',[appealId]);
+        if(!a.rowCount||a.rows[0].status!=='pending')throw Object.assign(new Error('Pending appeal not found.'),{status:404});
+        const row=a.rows[0];
+        await client.query('UPDATE suspension_appeals SET status=$2,decided_at=now(),decided_by=$3,decision_note=$4 WHERE id=$1',[appealId,decision,user.id,note]);
+        if(decision==='reinstate'){
+          await client.query("UPDATE players SET status='active',updated_at=now() WHERE id=$1 AND status='suspended'",[row.player_id]);
+          await client.query('UPDATE suspensions SET lifted_at=now(),lifted_by=$2 WHERE id=$1 AND lifted_at IS NULL',[row.suspension_id,user.id]);
+        }
+        await client.query("INSERT INTO notifications(id,player_id,channel,category,message) VALUES($1,$2,'in_app','appeal',$3)",['N_'+crypto.randomBytes(8).toString('hex'),row.player_id,'Your suspension appeal decision: '+decision+'. '+note]);
+        await client.query("INSERT INTO audit_logs(id,actor_account_id,actor_role,action,target_type,target_id,details) VALUES($1,$2,$3,'SUSPENSION_APPEAL_DECIDED','appeal',$4,$5::jsonb)",['AUD_'+crypto.randomBytes(8).toString('hex'),user.id,user.role,appealId,JSON.stringify({decision,note})]);
+        return {id:appealId,status:decision};
+      });
+      return sendJson(res,200,{ok:true,appeal});
+    }
+    if(method==='POST'&&route==='/api/finance/contribution'){
+      const user=requireRole(await actor(req),['finance_admin','founder']),input=await readBody(req),gross=Number(input.grossProfit),commissions=Number(input.referralCommissions),costs=Number(input.operatingCosts);
+      if([gross,commissions,costs].some(x=>!Number.isFinite(x)||x<0))throw Object.assign(new Error('Enter valid non-negative financial amounts.'),{status:400});
+      const contribution=Number((gross-commissions-costs).toFixed(2)),allocation=contribution>0?Number((contribution*.15).toFixed(2)):0,id='CON_'+crypto.randomBytes(8).toString('hex');
+      await withTransaction(async client=>{
+        await client.query('INSERT INTO prize_contributions(id,gross_profit,referral_commissions,operating_costs,contribution,allocation_rate,reserve_allocation,recorded_by,source_reference) VALUES($1,$2,$3,$4,$5,.15,$6,$7,NULLIF($8,\'\'))',[id,gross,commissions,costs,contribution,allocation,user.id,clean(input.sourceReference)]);
+        await client.query("INSERT INTO audit_logs(id,actor_account_id,actor_role,action,target_type,target_id,details) VALUES($1,$2,$3,'CONTRIBUTION_RECORDED','prize_contribution',$4,$5::jsonb)",['AUD_'+crypto.randomBytes(8).toString('hex'),user.id,user.role,id,JSON.stringify({gross,commissions,costs,contribution,allocation})]);
+      });
+      return sendJson(res,201,{ok:true,record:{id,grossProfit:gross,referralCommissions:commissions,operatingCosts:costs,contribution,allocation,at:new Date().toISOString(),createdBy:user.id}});
+    }
+    if(method==='POST'&&route==='/api/founder/season'){
+      const user=requireRole(await actor(req),['founder']),input=await readBody(req),name=clean(input.name),start=new Date(input.startAt||Date.now()),end=new Date(input.endAt);
+      if(name.length<2||!Number.isFinite(start.getTime())||!Number.isFinite(end.getTime())||end<=start)throw Object.assign(new Error('Provide a season name and valid start and end dates.'),{status:400});
+      const season=await withTransaction(async client=>{
+        const active=await client.query("SELECT id FROM seasons WHERE status='active' FOR UPDATE");
+        if(active.rowCount)throw Object.assign(new Error('Close the current season before starting another.'),{status:409});
+        const n=await client.query('SELECT COALESCE(MAX(season_number),0)+1 AS next FROM seasons'),num=Number(n.rows[0].next),id='S'+String(num).padStart(3,'0');
+        await client.query("INSERT INTO seasons(id,season_number,name,starts_at,ends_at,status,created_by) VALUES($1,$2,$3,$4,$5,'active',$6)",[id,num,name,start.toISOString(),end.toISOString(),user.id]);
+        await client.query("INSERT INTO audit_logs(id,actor_account_id,actor_role,action,target_type,target_id,details) VALUES($1,$2,$3,'SEASON_CREATED','season',$4,$5::jsonb)",['AUD_'+crypto.randomBytes(8).toString('hex'),user.id,user.role,id,JSON.stringify({name,startAt:start,endAt:end})]);
+        return {id,number:num,name,startAt:start.toISOString(),endAt:end.toISOString(),status:'active'};
+      });
+      return sendJson(res,201,{ok:true,season});
+    }
+    if(method==='POST'&&route==='/api/founder/close-season'){
+      const user=requireRole(await actor(req),['founder']);
+      const result=await withTransaction(async client=>{
+        const s=await client.query("SELECT id,ends_at FROM seasons WHERE status='active' ORDER BY starts_at DESC LIMIT 1 FOR UPDATE");
+        if(!s.rowCount)throw Object.assign(new Error('No active season.'),{status:404});
+        await client.query("UPDATE seasons SET status='closed_pending_approval',closed_at=now() WHERE id=$1",[s.rows[0].id]);
+        const p=await client.query("SELECT COUNT(*)::int AS count FROM referral_submissions WHERE status='pending' AND purchase_at<=$1",[s.rows[0].ends_at]);
+        await client.query("INSERT INTO audit_logs(id,actor_account_id,actor_role,action,target_type,target_id,details) VALUES($1,$2,$3,'SEASON_CLOSED_PENDING_REVIEW','season',$4,$5::jsonb)",['AUD_'+crypto.randomBytes(8).toString('hex'),user.id,user.role,s.rows[0].id,JSON.stringify({pending:p.rows[0].count})]);
+        return {id:s.rows[0].id,pending:p.rows[0].count};
+      });
+      return sendJson(res,200,{ok:true,pending:result.pending,season:result});
+    }
+
     if (route.startsWith('/api/')) {
       // Do not fall through to the JSON prototype: no PostgreSQL session may mutate JSON data.
       return sendJson(res, 501, {error:'This operation is not yet available on the PostgreSQL backend.'});

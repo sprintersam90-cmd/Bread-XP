@@ -4,8 +4,19 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { checkDatabase } = require('./db');
+const { handlePostgresApi } = require('./repositories/postgres-api');
 const { URL } = require('node:url');
 const ROOT = __dirname, PUBLIC = path.join(ROOT, 'public'), DATA_DIR = process.env.BREAD_XP_DATA_DIR || path.join(ROOT, 'data');
+// Fail closed: this prototype still uses JSON as its operational store. Never expose
+// demo credentials or non-persistent sessions from a production deployment.
+const POSTGRES_STORAGE = process.env.BREAD_XP_STORAGE === 'postgres';
+if (process.env.NODE_ENV === 'production') {
+  throw new Error('Unsafe deployment blocked: PostgreSQL migration is incomplete; several business routes are not yet implemented on the database backend.');
+}
+if (process.env.NODE_ENV === 'production' && (!process.env.BREAD_XP_ENCRYPTION_KEY || !process.env.BREAD_XP_LOOKUP_HMAC_KEY)) {
+  throw new Error('Unsafe deployment blocked: encryption and lookup HMAC keys are required.');
+}
 const DB_FILE = path.join(DATA_DIR, 'bread-xp.json');
 const PORT = Number(process.env.PORT || 3000);
 fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -89,10 +100,29 @@ async function api(req,res,url){const method=req.method,route=url.pathname;
  if(method==='POST'&&route==='/api/appeals'){ const a=role(req,['player']);const b=await body(req),p=db.players.find(x=>x.id===a.playerId);if(!p||p.status!=='suspended')throw Object.assign(new Error('No active suspension to appeal.'),{status:400});const sus=[...db.suspensions].reverse().find(x=>x.playerId===p.id);if(sus&&Date.now()>new Date(sus.appealDeadline).getTime())throw Object.assign(new Error('The seven-day appeal window has closed.'),{status:403});db.appeals.push({id:id('APL'),playerId:p.id,reason:clean(b.reason),at:now(),status:'pending'});audit(a,'SUSPENSION_APPEAL_SUBMITTED',p.id);save();return json(res,201,{ok:true});}
  if(method==='POST'&&route==='/api/profile'){const a=role(req,['player']);const b=await body(req),p=db.players.find(x=>x.id===a.playerId);if(b.paymentMethod)p.paymentMethod=clean(b.paymentMethod);if(b.paymentNumber)p.paymentNumber=normPhone(b.paymentNumber);if(b.notifications)p.notifications={...p.notifications,...b.notifications};audit(a,'PLAYER_PROFILE_UPDATED',p.id);save();return json(res,200,{ok:true});}
  if(method==='POST'&&route==='/api/founder/add-admin'){const a=role(req,['founder']);const b=await body(req);if(!b.username||!b.password||String(b.password).length<8||!['verification_admin','support_admin','finance_admin','distributor'].includes(b.role))throw Object.assign(new Error('Provide username, password (8+ characters) and a valid role.'),{status:400});if(db.users.some(u=>u.username===clean(b.username).toLowerCase()))throw Object.assign(new Error('Username already exists.'),{status:409});const u={id:id('U'),username:clean(b.username).toLowerCase(),passwordHash:passwordHash(b.password),role:b.role,playerId:null,displayName:clean(b.displayName)||clean(b.username)};db.users.push(u);audit(a,'ADMIN_ACCOUNT_CREATED',u.id,{username:u.username,role:u.role});save();return json(res,201,{ok:true,user:{id:u.id,username:u.username,role:u.role}});}
+ if(method==='GET'&&route==='/api/health/db'){
+  if(!process.env.DATABASE_URL)return json(res,503,{ok:false,database:'not_configured'});
+  try{await checkDatabase();return json(res,200,{ok:true,database:'connected'});}
+  catch(error){console.error('Database health check failed:',error.message);return json(res,503,{ok:false,database:'unavailable'});}
+ }
  if(method==='GET'&&route==='/api/health')return json(res,200,{ok:true,service:'Bread XP',mode:'local prototype',database:'local JSON file',time:now()});
  throw Object.assign(new Error('API route not found.'),{status:404});
  }catch(e){console.error(e);return json(res,e.status||500,{error:e.message||'Unexpected error'});}
 }
 const mime={'.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8','.js':'text/javascript; charset=utf-8','.json':'application/json; charset=utf-8','.svg':'image/svg+xml'};
-const server=http.createServer(async(req,res)=>{const url=new URL(req.url,'http://localhost');if(url.pathname.startsWith('/api/'))return api(req,res,url);let file=path.join(PUBLIC,url.pathname==='/'?'index.html':decodeURIComponent(url.pathname));if(!file.startsWith(PUBLIC)){res.writeHead(403);return res.end('Forbidden');}if(!fs.existsSync(file)||fs.statSync(file).isDirectory())file=path.join(PUBLIC,'index.html');try{res.writeHead(200,{'Content-Type':mime[path.extname(file)]||'application/octet-stream','Cache-Control':'no-cache'});fs.createReadStream(file).pipe(res);}catch{res.writeHead(404);res.end('Not found');}});
-server.listen(PORT,()=>console.log(`Bread XP running at http://localhost:${PORT}`));
+const server=http.createServer(async(req,res)=>{const url=new URL(req.url,'http://localhost');if(url.pathname.startsWith('/api/'))return POSTGRES_STORAGE ? handlePostgresApi(req,res,url) : api(req,res,url);let file=path.join(PUBLIC,url.pathname==='/'?'index.html':decodeURIComponent(url.pathname));if(!file.startsWith(PUBLIC)){res.writeHead(403);return res.end('Forbidden');}if(!fs.existsSync(file)||fs.statSync(file).isDirectory())file=path.join(PUBLIC,'index.html');try{res.writeHead(200,{'Content-Type':mime[path.extname(file)]||'application/octet-stream','Cache-Control':'no-cache'});fs.createReadStream(file).pipe(res);}catch{res.writeHead(404);res.end('Not found');}});
+async function startServer(){
+  if(POSTGRES_STORAGE){
+    const database=await checkDatabase();
+    console.log('Bread XP PostgreSQL ready:',database.database);
+  }
+  await new Promise((resolve,reject)=>{
+    server.once('error',reject);
+    server.listen(PORT,resolve);
+  });
+  console.log(`Bread XP running at http://localhost:${PORT}`);
+}
+startServer().catch(error=>{
+  console.error('Bread XP startup failed:',error.message);
+  process.exit(1);
+});

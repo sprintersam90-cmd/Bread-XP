@@ -4,6 +4,17 @@
   "private": true,
   "description": "Bread XP integrated local prototype for Breadwinner Empire",
   "main": "server.js",
-  "scripts": {"start": "node server.js", "dev": "node server.js", "test": "node --test"},
-  "engines": {"node": ">=20"}
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node server.js",
+    "test": "node --test",
+    "test:neon": "node --test test/neon-*.test.js",
+    "db:migrate": "node scripts/migrate.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "pg": "^8.16.3"
+  }
 }

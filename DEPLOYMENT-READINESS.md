@@ -2,7 +2,7 @@
 
 ## Current release
 
-**V1.0.1 — functional local prototype.** The application is designed for local demonstration and workflow testing. It is not yet approved for public student registration or live financial operations.
+**Development migration — NOT production-ready.** The live application routes still use JSON storage and in-memory sessions. PostgreSQL repositories exist for accounts, referrals and sessions, but they are not wired into `server.js`. Do not deploy for public student registration or live financial operations.
 
 ## Included now
 
@@ -19,7 +19,7 @@
 
 ## Before public launch
 
-1. Replace the JSON file store with a hosted PostgreSQL connection and transactional data-access layer. The included SQL file is a reference schema; it is not currently connected to the running prototype.
+1. Complete the PostgreSQL migration for every API route. Current `server.js` still uses JSON as its operational store; only selected repositories have been implemented and tested. The production startup guard intentionally blocks all production startup.
 2. Add real phone OTP and account recovery using a selected provider.
 3. Add CSRF protection, rate limiting, stricter input validation, security headers, HTTPS-only secure cookies, session persistence and expiry/revocation controls.
 4. Add database-backed idempotency and concurrency-safe transactions for referral approval, commission awards, season close and payment batches.
@@ -33,7 +33,7 @@
 
 ## Hosting note
 
-A Render Blueprint or service cannot be deployed from this local ZIP alone. Render's Git-backed deployment needs the project pushed to a GitHub, GitLab or Bitbucket repository. No repository URL has been supplied yet. Do not deploy the current JSON-file prototype as a multi-user production service: local filesystem storage is not a safe shared production database and may be ephemeral.
+The repository is connected to GitHub and a Render service exists, but production is intentionally not enabled for this migration branch. Do not bypass the production startup guard. A separate protected staging deployment, with isolated development credentials and no real customer data, is required after all routes are database-backed and end-to-end tests pass.
 
 ## Demo data and credentials
 

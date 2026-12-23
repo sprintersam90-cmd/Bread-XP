@@ -1,0 +1,38 @@
+name: Bread XP development checks
+
+on:
+  push:
+    branches:
+      - redx-storefront-development
+  pull_request:
+    branches:
+      - main
+      - redx-storefront-development
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-syntax:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install dependencies
+        run: npm install
+      - name: Run automated tests
+        run: npm test
+      - name: Check JavaScript syntax
+        run: |
+          node --check server.js
+          node --check db.js
+          node --check security.js
+          node --check repositories/postgres-api.js
+          node --check public/app.js
+          node --check public/store.js
+          node --check public/admin.js

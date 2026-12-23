@@ -588,7 +588,7 @@ async function handlePostgresApi(req, res, url) {
       });
       return sendJson(res,200,{ok:true,paused});
     }
-    const playerStatusRoute=route.match(/^\\/api\\/player\\/([^/]+)\\/status$/);
+    const playerStatusRoute=route.match(/^\/api\/player\\/([^/]+)\/status$/);
     if(method==='POST'&&playerStatusRoute){
       const user=requireRole(await actor(req),['support_admin','founder']),playerId=decodeURIComponent(playerStatusRoute[1]),input=await readBody(req),next=clean(input.status),reason=clean(input.reason),permanent=Boolean(input.permanent);
       if(!['active','suspended'].includes(next))throw Object.assign(new Error('Invalid player status.'),{status:400});
@@ -633,7 +633,7 @@ async function handlePostgresApi(req, res, url) {
       });
       return sendJson(res,201,{ok:true,appeal});
     }
-    const appealDecisionRoute=route.match(/^\\/api\\/appeals\\/([^/]+)\\/decision$/);
+    const appealDecisionRoute=route.match(/^\/api\/appeals\\/([^/]+)\/decision$/);
     if(method==='POST'&&appealDecisionRoute){
       const user=requireRole(await actor(req),['founder','support_admin']),input=await readBody(req),decision=clean(input.decision),note=clean(input.note),appealId=decodeURIComponent(appealDecisionRoute[1]);
       if(!['uphold','reinstate'].includes(decision))throw Object.assign(new Error('Choose uphold or reinstate.'),{status:400});
@@ -713,7 +713,7 @@ async function handlePostgresApi(req, res, url) {
       });
       return sendJson(res,201,{ok:true,batch});
     }
-    const batchApproveRoute=route.match(/^\\/api\\/finance\\/batch\\/([^/]+)\\/approve$/);
+    const batchApproveRoute=route.match(/^\/api\/finance\/batch\\/([^/]+)\/approve$/);
     if(method==='POST'&&batchApproveRoute){
       const user=requireRole(await actor(req),['founder']),id=decodeURIComponent(batchApproveRoute[1]);
       const result=await withTransaction(async client=>{
@@ -725,7 +725,7 @@ async function handlePostgresApi(req, res, url) {
       });
       return sendJson(res,200,{ok:true,batch:result});
     }
-    const batchProcessRoute=route.match(/^\\/api\\/finance\\/batch\\/([^/]+)\\/mark-processed$/);
+    const batchProcessRoute=route.match(/^\/api\/finance\/batch\\/([^/]+)\/mark-processed$/);
     if(method==='POST'&&batchProcessRoute){
       const user=requireRole(await actor(req),['finance_admin','founder']),input=await readBody(req),evidence=clean(input.evidence),id=decodeURIComponent(batchProcessRoute[1]);
       if(evidence.length<3)throw Object.assign(new Error('Add a real transaction reference after the transfer has been completed.'),{status:400});

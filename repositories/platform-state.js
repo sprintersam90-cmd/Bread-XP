@@ -52,8 +52,8 @@ async function getPlatformState(actor) {
       SELECT p.*, COALESCE(x.lifetime_xp,0)::int AS lifetime_xp,
              COALESCE(ss.seasonal_xp,0)::int AS seasonal_xp,
              COALESCE(ss.verified_referrals,0)::int AS verified_referrals,
-             COALESCE(c.earned,0)::numeric AS commission_earned,
-             COALESCE(c.paid,0)::numeric AS commission_paid
+             CASE WHEN $1::boolean THEN COALESCE(c.earned,0)::numeric ELSE 0 END AS commission_earned,
+             CASE WHEN $1::boolean THEN COALESCE(c.paid,0)::numeric ELSE 0 END AS commission_paid
         FROM players p
         LEFT JOIN LATERAL (SELECT SUM(amount) AS lifetime_xp FROM xp_transactions WHERE player_id=p.id) x ON TRUE
         LEFT JOIN player_season_stats ss ON ss.player_id=p.id AND ss.season_id=(SELECT id FROM seasons WHERE status='active' LIMIT 1)

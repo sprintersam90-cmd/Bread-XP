@@ -697,13 +697,14 @@ async function handlePostgresApi(req, res, url) {
         const disputed=await client.query("SELECT DISTINCT ambassador_player_id FROM referral_submissions WHERE status='disputed'");
         const excluded=disputed.rows.map(x=>x.ambassador_player_id);
         const due=await client.query(
-          "SELECT p.id,p.preferred_payment_method,p.payment_details_ciphertext,COALESCE(SUM(c.amount) FILTER(WHERE c.transaction_type='earned' AND c.status='outstanding'),0)-COALESCE(SUM(c.amount) FILTER(WHERE c.transaction_type='adjustment' AND c.status='outstanding'),0) AS due FROM players p JOIN commission_transactions c ON c.player_id=p.id WHERE p.status='active' AND NOT(p.id=ANY($1::text[])) GROUP BY p.id,p.preferred_payment_method,p.payment_details_ciphertext HAVING COALESCE(SUM(c.amount) FILTER(WHERE c.transaction_type='earned' AND c.status='outstanding'),0)>COALESCE(SUM(c.amount) FILTER(WHERE c.transaction_type='paid' AND c.status='paid'),0) ORDER BY p.id FOR UPDATE OF p",[excluded]);
+          "SELECT p.id,p.preferred_payment_method,p.payment_details_ciphertext,COALESCE(SUM(c.amount) FILTER(WHERE c.transaction_type='earned' AND c.status='outstanding'),0)-COALESCE(SUM(c.amount) FILTER(WHERE c.transaction_type='adjustment' AND c.status='outstanding'),0) AS due FROM players p JOIN commission_transactions c ON c.player_id=p.id WHERE p.status='active' AND NOT(p.id=ANY($1::text[])) GROUP BY p.id,p.preferred_payment_method,p.payment_details_ciphertext HAVING COALESCE(SUM(c.amount) FILTER(WHERE c.transaction_type='earned' AND c.status='outstanding'),0)>COALESCE(SUM(c.amount) FILTER(WHERE c.transaction_type='paid' AND c.status='paid'),0) ORDER BY p.id",[excluded]);
         if(!due.rowCount)throw Object.assign(new Error('There are no eligible outstanding commissions.'),{status:400});
         const id='PAY_'+crypto.randomBytes(8).toString('hex');let total=0;
         for(const item of due.rows){
           const amount=Number(item.due);if(!(amount>0))continue;
           total+=amount;
           await client.query("INSERT INTO payment_batch_items(id,batch_id,player_id,amount,payment_method,payment_details_ciphertext,status) VALUES($1,$2,$3,$4,$5,$6,'pending')",['PBI_'+crypto.randomBytes(8).toString('hex'),id,item.id,amount,item.preferred_payment_method,item.payment_details_ciphertext]);
+          await client.query("UPDATE commission_transactions SET status='batched',payment_batch_id=$2 WHERE player_id=$1 AND transaction_type='earned' AND status='outstanding'",[item.id,id]);
         }
         if(!(total>0))throw Object.assign(new Error('There are no positive outstanding commissions.'),{status:400});
         await client.query("INSERT INTO payment_batches(id,status,total_amount,created_by) VALUES($1,'awaiting_founder_approval',$2,$3)",[id,total,user.id]);
@@ -737,7 +738,7 @@ async function handlePostgresApi(req, res, url) {
           const dispute=await client.query("SELECT EXISTS(SELECT 1 FROM referral_submissions WHERE ambassador_player_id=$1 AND status='disputed') AS has_dispute",[item.player_id]);
           if(item.player_status!=='active'||dispute.rows[0].has_dispute){await client.query("UPDATE payment_batch_items SET status='held',failure_reason=$2 WHERE id=$1",[item.id,item.player_status!=='active'?'Player suspended':'Referral dispute']);held+=Number(item.amount);continue;}
           await client.query("UPDATE payment_batch_items SET status='processed',provider_reference=$2 WHERE id=$1",[item.id,evidence]);
-          const commissions=await client.query("UPDATE commission_transactions SET status='paid',payment_batch_id=$2 WHERE player_id=$1 AND transaction_type='earned' AND status='outstanding' RETURNING amount",[item.player_id,id]);
+          const commissions=await client.query("UPDATE commission_transactions SET status='paid' WHERE player_id=$1 AND transaction_type='earned' AND status='batched' AND payment_batch_id=$2 RETURNING amount",[item.player_id,id]);
           const sum=commissions.rows.reduce((n,x)=>n+Number(x.amount),0);paid+=Math.min(sum,Number(item.amount));
           await client.query("INSERT INTO commission_transactions(id,player_id,payment_batch_id,amount,transaction_type,status,idempotency_key,actor_account_id,note) VALUES($1,$2,$3,$4,'paid','paid',$5,$6,$7)",['COM_'+crypto.randomBytes(8).toString('hex'),item.player_id,id,item.amount,'batch-paid:'+id+':'+item.player_id,user.id,evidence]);
         }

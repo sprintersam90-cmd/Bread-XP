@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const { authenticateAccount, createPlayerAccount } = require('./accounts');
 const { createSession, findSession, revokeSession } = require('./sessions');
 const { getPlatformState } = require('./platform-state');
+const { submitReferral, decideReferral, resolveReferralDispute } = require('./referrals');
 const { getPool, withTransaction } = require('../db');
 const { encryptSensitive, decryptSensitive, lookupHash, normalizePhone } = require('../security');
 
@@ -73,6 +74,35 @@ async function handlePostgresApi(req, res, url) {
     if (method === 'GET' && route === '/api/state') {
       const user = requireRole(await actor(req), ['player','founder','verification_admin','support_admin','finance_admin','distributor']);
       return sendJson(res, 200, await getPlatformState(user));
+    }
+    if (method === 'POST' && route === '/api/referrals') {
+      const user = requireRole(await actor(req), ['distributor','founder']);
+      const input = await readBody(req);
+      if (!input.ambassadorId && input.referralCode) {
+        const found = await getPool().query(
+          'SELECT id FROM players WHERE upper(referral_code)=upper($1) AND status=$2 LIMIT 1',
+          [clean(input.referralCode), 'active']
+        );
+        input.ambassadorId = found.rows[0]?.id || '';
+      }
+      const result = await submitReferral(input, user);
+      return sendJson(res, 201, {ok:true, referral:result, disputed:Boolean(result.disputed)});
+    }
+    const referralDecisionRoute = route.match(/^\/api\/referrals\/([^/]+)\/decision$/);
+    if (method === 'POST' && referralDecisionRoute) {
+      const user = requireRole(await actor(req), ['verification_admin','founder']);
+      const input = await readBody(req);
+      const result = await decideReferral(decodeURIComponent(referralDecisionRoute[1]), input.decision, input.note, user);
+      return sendJson(res, 200, {ok:true, referral:result});
+    }
+    const referralDisputeRoute = route.match(/^\/api\/referrals\/([^/]+)\/resolve-dispute$/);
+    if (method === 'POST' && referralDisputeRoute) {
+      const user = requireRole(await actor(req), ['founder']);
+      const input = await readBody(req);
+      const result = await resolveReferralDispute(
+        decodeURIComponent(referralDisputeRoute[1]), input.winnerReferralId, input.note, user
+      );
+      return sendJson(res, 200, {ok:true, resolution:result});
     }
     const inventoryRoute = route.match(/^\/api\/store\/admin\/products\/(\d+)\/inventory$/);
     if (method === 'POST' && inventoryRoute) {

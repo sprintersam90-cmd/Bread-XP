@@ -125,9 +125,7 @@ async function getPlatformState(actor) {
   const own = actor.playerId ? playersResult.rows.find(p => p.id === actor.playerId) : null;
   let ownProfile=null;
   if(own){const {decryptSensitive}=require('../security');ownProfile={paymentMethod:own.preferred_payment_method,paymentNumber:own.payment_details_ciphertext?decryptSensitive(own.payment_details_ciphertext):'',notifications:own.notification_preferences||{inApp:true,whatsapp:false,email:false}};}
-  let ownProfile=null;
-  if(own){const {decryptSensitive}=require('../security');ownProfile={paymentMethod:own.preferred_payment_method,paymentNumber:own.payment_details_ciphertext?decryptSensitive(own.payment_details_ciphertext):'',notifications:own.notification_preferences||{inApp:true,whatsapp:false,email:false}};}
-  const referralPhones = ['founder','verification_admin','support_admin'].includes(actor.role);
+    const referralPhones = ['founder','verification_admin','support_admin'].includes(actor.role);
   let referrals = referralsResult.rows;
   if (playerRole) referrals = referrals.filter(r => r.ambassador_player_id === actor.playerId);
   else if (actor.role === 'distributor') referrals = referrals.filter(r => r.submitted_by === actor.id);

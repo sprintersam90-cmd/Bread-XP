@@ -60,14 +60,14 @@ async function getPlatformState(actor) {
         LEFT JOIN LATERAL (SELECT SUM(amount) FILTER (WHERE transaction_type='earned') AS earned,
                                   SUM(amount) FILTER (WHERE transaction_type='paid' AND status='processed') AS paid
                              FROM commission_transactions WHERE player_id=p.id) c ON TRUE
-       ORDER BY p.created_at`),
+       ORDER BY p.created_at`, [finance]),
     pool.query(`
       SELECT r.*, p.gaming_username AS ambassador_username
         FROM referral_submissions r JOIN players p ON p.id=r.ambassador_player_id
        ORDER BY r.submitted_at DESC LIMIT 500`),
     pool.query('SELECT setting_key, setting_value FROM system_settings'),
-    pool.query('SELECT * FROM notifications WHERE player_id=$1 ORDER BY created_at DESC LIMIT 100', [actor.playerId || null]),
-    pool.query('SELECT * FROM achievements WHERE player_id=$1 ORDER BY awarded_at DESC', [actor.playerId || null]),
+    actor.playerId ? pool.query('SELECT * FROM notifications WHERE player_id=$1 ORDER BY created_at DESC LIMIT 100', [actor.playerId]) : Promise.resolve({rows:[]}),
+    actor.playerId ? pool.query('SELECT * FROM achievements WHERE player_id=$1 ORDER BY awarded_at DESC', [actor.playerId]) : Promise.resolve({rows:[]}),
     pool.query('SELECT * FROM seasons ORDER BY season_number DESC'),
     support ? pool.query('SELECT * FROM suspensions ORDER BY suspended_at DESC') : Promise.resolve({ rows: [] }),
     support ? pool.query('SELECT * FROM suspension_appeals ORDER BY submitted_at DESC') : Promise.resolve({ rows: [] }),

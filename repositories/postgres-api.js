@@ -668,7 +668,7 @@ async function handlePostgresApi(req, res, url) {
       const awards=await withTransaction(async client=>{
         const season=await client.query("SELECT id,ends_at FROM seasons WHERE status='closed_pending_approval' ORDER BY starts_at DESC LIMIT 1 FOR UPDATE");
         if(!season.rowCount)throw Object.assign(new Error('No season is awaiting championship approval.'),{status:404});
-        const pending=await client.query("SELECT COUNT(*)::int AS n FROM referral_submissions WHERE status IN ('pending','disputed') AND purchase_at<=$1",[season.rows[0].ends_at]);
+        const pending=await client.query("SELECT COUNT(*)::int AS n FROM referral_submissions WHERE status IN ('pending','disputed') AND purchase_at BETWEEN (SELECT starts_at FROM seasons WHERE id=$1) AND $2",[season.rows[0].id,season.rows[0].ends_at]);
         if(pending.rows[0].n)throw Object.assign(new Error('Resolve all pending and disputed referrals from this season before certifying champions.'),{status:409});
         const board=await client.query(
           "SELECT p.id,p.gaming_username,ss.seasonal_xp FROM player_season_stats ss JOIN players p ON p.id=ss.player_id WHERE ss.season_id=$1 AND p.status='active' ORDER BY ss.seasonal_xp DESC,ss.last_xp_reached_at ASC,p.created_at ASC",
@@ -687,7 +687,7 @@ async function handlePostgresApi(req, res, url) {
         for(const award of selected){
           const amount=Number((available*award.rate).toFixed(2));
           const id='AWD_'+crypto.randomBytes(8).toString('hex');
-          await client.query("INSERT INTO championship_awards(id,season_id,player_id,category,award_value,status) VALUES($1,$2,$3,$4,$5,'claimable')",[id,season.rows[0].id,award.player.id,award.category,amount]);
+          await client.query("INSERT INTO championship_awards(id,season_id,player_id,category,seasonal_xp,allocation_rate,performance_factor,award_value,cash_target,product_cost_target,recognition_cost_target,status,founder_approved_by,approved_at) VALUES($1,$2,$3,$4,$5,$6,1,$7,$8,$9,$10,'claimable',$11,now())",[id,season.rows[0].id,award.player.id,award.category,award.player.seasonal_xp,award.rate,amount,Number((amount*.5).toFixed(2)),Number((amount*.35).toFixed(2)),Number((amount*.15).toFixed(2)),user.id]);
           await client.query("INSERT INTO notifications(id,player_id,channel,category,message) VALUES($1,$2,'in_app','champion',$3)",['N_'+crypto.randomBytes(8).toString('hex'),award.player.id,'Founder approved your '+award.category+' Champion award: GH₵'+amount.toFixed(2)+'.']);
           created.push({id,category:award.category,playerId:award.player.id,playerName:award.player.gaming_username,seasonalXP:award.player.seasonal_xp,amount,status:'claimable'});
         }

@@ -169,10 +169,10 @@ async function handlePostgresApi(req, res, url) {
         getPool().query('SELECT id, name, fee_pesewas FROM breadxp_v2.delivery_zones WHERE is_active=TRUE ORDER BY fee_pesewas,name'),
         getPool().query('SELECT id, name, location_description FROM breadxp_v2.collection_points WHERE is_active=TRUE ORDER BY name')
       ]);
-      const rawPhone = normalizePhone(url.searchParams.get('phone') || '').replace(/\\+/g, '');
+      const rawPhone = normalizePhone(url.searchParams.get('phone') || '').split('+').join('');
       const phone = rawPhone.length === 10 && rawPhone[0] === '0' ? '233' + rawPhone.slice(1) : rawPhone;
       let suggestedCollectionPoints = [];
-      if (/^233\\d{9}$/.test(phone)) {
+      if (phone.length === 12 && phone.startsWith('233') && [...phone].every(char => char >= '0' && char <= '9')) {
         const suggestions = await getPool().query(
           `SELECT id,suggested_name,location_description,fee_pesewas FROM breadxp_v2.collection_point_suggestions
             WHERE customer_phone_lookup_hash=$1 AND status='approved' ORDER BY created_at DESC`, [lookupHash(phone)]
@@ -188,10 +188,10 @@ async function handlePostgresApi(req, res, url) {
     }
     if (method === 'POST' && route === '/api/store/collection-suggestions') {
       const input=await readBody(req),customerName=clean(input.customerName);
-      const rawPhone=normalizePhone(input.phone).replace(/\\+/g,'');
+      const rawPhone=normalizePhone(input.phone).split('+').join('');
       const phone=rawPhone.length===10&&rawPhone[0]==='0'?'233'+rawPhone.slice(1):rawPhone;
       const suggestedName=clean(input.suggestedName),locationDescription=clean(input.locationDescription),deliveryRound=clean(input.deliveryRound);
-      if(customerName.length<2||customerName.length>100||!/^233\\d{9}$/.test(phone)||suggestedName.length<2||locationDescription.length<5||!['morning','evening'].includes(deliveryRound))
+      if(customerName.length<2||customerName.length>100||!(phone.length===12&&phone.startsWith('233')&&[...phone].every(char=>char>='0'&&char<='9'))||suggestedName.length<2||locationDescription.length<5||!['morning','evening'].includes(deliveryRound))
         throw Object.assign(new Error('Enter your name, valid Ghanaian phone number, suggested point, directions and delivery round.'),{status:400});
       const saved=await getPool().query(
         `INSERT INTO breadxp_v2.collection_point_suggestions

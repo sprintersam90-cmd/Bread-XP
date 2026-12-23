@@ -111,4 +111,18 @@ async function api(req,res,url){const method=req.method,route=url.pathname;
 }
 const mime={'.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8','.js':'text/javascript; charset=utf-8','.json':'application/json; charset=utf-8','.svg':'image/svg+xml'};
 const server=http.createServer(async(req,res)=>{const url=new URL(req.url,'http://localhost');if(url.pathname.startsWith('/api/'))return POSTGRES_STORAGE ? handlePostgresApi(req,res,url) : api(req,res,url);let file=path.join(PUBLIC,url.pathname==='/'?'index.html':decodeURIComponent(url.pathname));if(!file.startsWith(PUBLIC)){res.writeHead(403);return res.end('Forbidden');}if(!fs.existsSync(file)||fs.statSync(file).isDirectory())file=path.join(PUBLIC,'index.html');try{res.writeHead(200,{'Content-Type':mime[path.extname(file)]||'application/octet-stream','Cache-Control':'no-cache'});fs.createReadStream(file).pipe(res);}catch{res.writeHead(404);res.end('Not found');}});
-server.listen(PORT,()=>console.log(`Bread XP running at http://localhost:${PORT}`));
+async function startServer(){
+  if(POSTGRES_STORAGE){
+    const database=await checkDatabase();
+    console.log('Bread XP PostgreSQL ready:',database.database);
+  }
+  await new Promise((resolve,reject)=>{
+    server.once('error',reject);
+    server.listen(PORT,resolve);
+  });
+  console.log(`Bread XP running at http://localhost:${PORT}`);
+}
+startServer().catch(error=>{
+  console.error('Bread XP startup failed:',error.message);
+  process.exit(1);
+});

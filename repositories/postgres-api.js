@@ -652,6 +652,27 @@ async function handlePostgresApi(req, res, url) {
       });
       return sendJson(res,200,{ok:true,appeal});
     }
+
+    if(method==='POST'&&route==='/api/profile'){
+      const user=requireRole(await actor(req),['player']),input=await readBody(req);
+      const methodName=clean(input.paymentMethod),number=clean(input.paymentNumber);
+      const allowed=['MTN MoMo','Telecel Cash','AT Money','Bank transfer'];
+      if(methodName&&!allowed.includes(methodName))throw Object.assign(new Error('Choose a supported payment method.'),{status:400});
+      if(number&&normalizePhone(number).replace(/[^0-9]/g,'').length<9)throw Object.assign(new Error('Enter a valid payment account or phone number.'),{status:400});
+      const preferences=input.notifications&&typeof input.notifications==='object'?{
+        inApp:Boolean(input.notifications.inApp),whatsapp:Boolean(input.notifications.whatsapp),email:Boolean(input.notifications.email)
+      }:null;
+      await withTransaction(async client=>{
+        const saved=await client.query('SELECT id FROM players WHERE id=$1 FOR UPDATE',[user.playerId]);
+        if(!saved.rowCount)throw Object.assign(new Error('Player profile not found.'),{status:404});
+        await client.query(
+          'UPDATE players SET preferred_payment_method=COALESCE(NULLIF($2,\'\'),preferred_payment_method),payment_details_ciphertext=CASE WHEN $3<>\'\' THEN $4 ELSE payment_details_ciphertext END,notification_preferences=COALESCE($5::jsonb,notification_preferences),updated_at=now() WHERE id=$1',
+          [user.playerId,methodName,number,number?encryptSensitive(normalizePhone(number)):null,preferences?JSON.stringify(preferences):null]
+        );
+        await client.query("INSERT INTO audit_logs(id,actor_account_id,actor_role,action,target_type,target_id,details) VALUES($1,$2,$3,'PLAYER_PROFILE_UPDATED','player',$4,'{}'::jsonb)",['AUD_'+crypto.randomBytes(8).toString('hex'),user.id,user.role,user.playerId]);
+      });
+      return sendJson(res,200,{ok:true});
+    }
     if(method==='POST'&&route==='/api/finance/contribution'){
       const user=requireRole(await actor(req),['finance_admin','founder']),input=await readBody(req),gross=Number(input.grossProfit),commissions=Number(input.referralCommissions),costs=Number(input.operatingCosts);
       if([gross,commissions,costs].some(x=>!Number.isFinite(x)||x<0))throw Object.assign(new Error('Enter valid non-negative financial amounts.'),{status:400});

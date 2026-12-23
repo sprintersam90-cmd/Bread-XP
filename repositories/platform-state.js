@@ -118,7 +118,14 @@ async function getPlatformState(actor) {
     operatingCosts:Number(row.operating_costs),contribution:Number(row.contribution),
     allocation:Number(row.reserve_allocation),at:row.recorded_at,createdBy:row.recorded_by
   }));
-  const players = playersResult.rows.map(row => publicPlayer(row, finance));
+  const players = playersResult.rows.map(row => {
+    const view = publicPlayer(row, finance);
+    if (row.id !== actor.playerId && !founder) {
+      delete view.referralCode;
+      delete view.invitationCode;
+    }
+    return view;
+  });
   const board = players.filter(p => p.status === 'active').sort((a,b) =>
     b.seasonalXP-a.seasonalXP || a.createdAt-b.createdAt || b.verifiedReferrals-a.verifiedReferrals
   ).map((p,index) => ({ ...p, rankName: rankFor(p.lifetimeXP).name, position: index+1 }));

@@ -697,14 +697,14 @@ async function handlePostgresApi(req, res, url) {
         const disputed=await client.query("SELECT DISTINCT ambassador_player_id FROM referral_submissions WHERE status='disputed'");
         const excluded=disputed.rows.map(x=>x.ambassador_player_id);
         const due=await client.query(
-          "SELECT p.id,p.preferred_payment_method,p.payment_details_ciphertext,COALESCE(SUM(c.amount) FILTER(WHERE c.transaction_type='earned' AND c.status='outstanding'),0)-COALESCE(SUM(c.amount) FILTER(WHERE c.transaction_type='adjustment' AND c.status='outstanding'),0) AS due FROM players p JOIN commission_transactions c ON c.player_id=p.id WHERE p.status='active' AND NOT(p.id=ANY($1::text[])) GROUP BY p.id,p.preferred_payment_method,p.payment_details_ciphertext HAVING COALESCE(SUM(c.amount) FILTER(WHERE c.transaction_type='earned' AND c.status='outstanding'),0)>COALESCE(SUM(c.amount) FILTER(WHERE c.transaction_type='paid' AND c.status='paid'),0) ORDER BY p.id",[excluded]);
+          "SELECT p.id,p.preferred_payment_method,p.payment_details_ciphertext,COALESCE(SUM(c.amount) FILTER(WHERE c.transaction_type='earned' AND c.status='outstanding'),0)-COALESCE(SUM(c.amount) FILTER(WHERE c.transaction_type='adjustment' AND c.status='outstanding'),0) AS due FROM players p JOIN commission_transactions c ON c.player_id=p.id WHERE p.status='active' AND NOT(p.id=ANY($1::text[])) GROUP BY p.id,p.preferred_payment_method,p.payment_details_ciphertext HAVING COALESCE(SUM(c.amount) FILTER(WHERE c.transaction_type='earned' AND c.status='outstanding'),0)>COALESCE(SUM(c.amount) FILTER(WHERE c.transaction_type='paid' AND c.status='processed'),0) ORDER BY p.id",[excluded]);
         if(!due.rowCount)throw Object.assign(new Error('There are no eligible outstanding commissions.'),{status:400});
         const id='PAY_'+crypto.randomBytes(8).toString('hex');let total=0;
         for(const item of due.rows){
           const amount=Number(item.due);if(!(amount>0))continue;
           total+=amount;
           await client.query("INSERT INTO payment_batch_items(id,batch_id,player_id,amount,payment_method,payment_details_ciphertext,status) VALUES($1,$2,$3,$4,$5,$6,'pending')",['PBI_'+crypto.randomBytes(8).toString('hex'),id,item.id,amount,item.preferred_payment_method,item.payment_details_ciphertext]);
-          await client.query("UPDATE commission_transactions SET status='batched',payment_batch_id=$2 WHERE player_id=$1 AND transaction_type='earned' AND status='outstanding'",[item.id,id]);
+          await client.query("UPDATE commission_transactions SET status='approved',payment_batch_id=$2 WHERE player_id=$1 AND transaction_type='earned' AND status='outstanding'",[item.id,id]);
         }
         if(!(total>0))throw Object.assign(new Error('There are no positive outstanding commissions.'),{status:400});
         await client.query("INSERT INTO payment_batches(id,status,total_amount,created_by) VALUES($1,'awaiting_founder_approval',$2,$3)",[id,total,user.id]);
@@ -736,13 +736,13 @@ async function handlePostgresApi(req, res, url) {
         let paid=0,held=0;
         for(const item of items.rows){
           const dispute=await client.query("SELECT EXISTS(SELECT 1 FROM referral_submissions WHERE ambassador_player_id=$1 AND status='disputed') AS has_dispute",[item.player_id]);
-          if(item.player_status!=='active'||dispute.rows[0].has_dispute){await client.query("UPDATE payment_batch_items SET status='held',failure_reason=$2 WHERE id=$1",[item.id,item.player_status!=='active'?'Player suspended':'Referral dispute']);held+=Number(item.amount);continue;}
+          if(item.player_status!=='active'||dispute.rows[0].has_dispute){await client.query("UPDATE payment_batch_items SET status='held',failure_reason=$2 WHERE id=$1",[item.id,item.player_status!=='active'?'Player suspended':'Referral dispute']);await client.query("UPDATE commission_transactions SET status='outstanding',payment_batch_id=NULL WHERE player_id=$1 AND transaction_type='earned' AND status='approved' AND payment_batch_id=$2",[item.player_id,id]);held+=Number(item.amount);continue;}
           await client.query("UPDATE payment_batch_items SET status='processed',provider_reference=$2 WHERE id=$1",[item.id,evidence]);
-          const commissions=await client.query("UPDATE commission_transactions SET status='paid' WHERE player_id=$1 AND transaction_type='earned' AND status='batched' AND payment_batch_id=$2 RETURNING amount",[item.player_id,id]);
+          const commissions=await client.query("UPDATE commission_transactions SET status='processed' WHERE player_id=$1 AND transaction_type='earned' AND status='approved' AND payment_batch_id=$2 RETURNING amount",[item.player_id,id]);
           const sum=commissions.rows.reduce((n,x)=>n+Number(x.amount),0);paid+=Math.min(sum,Number(item.amount));
-          await client.query("INSERT INTO commission_transactions(id,player_id,payment_batch_id,amount,transaction_type,status,idempotency_key,actor_account_id,note) VALUES($1,$2,$3,$4,'paid','paid',$5,$6,$7)",['COM_'+crypto.randomBytes(8).toString('hex'),item.player_id,id,item.amount,'batch-paid:'+id+':'+item.player_id,user.id,evidence]);
+          await client.query("INSERT INTO commission_transactions(id,player_id,payment_batch_id,amount,transaction_type,status,idempotency_key,actor_account_id,note) VALUES($1,$2,$3,$4,'paid','processed',$5,$6,$7)",['COM_'+crypto.randomBytes(8).toString('hex'),item.player_id,id,item.amount,'batch-paid:'+id+':'+item.player_id,user.id,evidence]);
         }
-        await client.query("UPDATE payment_batches SET status='processed',paid_amount=$2,held_amount=$3,processed_at=now(),evidence_reference=$4 WHERE id=$1",[id,paid,held,evidence]);
+        await client.query("UPDATE payment_batches SET status=CASE WHEN $3>0 THEN 'partially_held' ELSE 'processed' END,paid_amount=$2,held_amount=$3,processed_at=now(),evidence_reference=$4 WHERE id=$1",[id,paid,held,evidence]);
         await client.query("INSERT INTO audit_logs(id,actor_account_id,actor_role,action,target_type,target_id,details) VALUES($1,$2,$3,'PAYMENT_BATCH_PROCESSED','payment_batch',$4,$5::jsonb)",['AUD_'+crypto.randomBytes(8).toString('hex'),user.id,user.role,id,JSON.stringify({paid,held,evidence,warning:'External transfer must have been completed before recording.'})]);
         return {id,status:'processed',paidAmount:paid,heldAmount:held};
       });

@@ -125,6 +125,8 @@ async function getPlatformState(actor) {
   const own = actor.playerId ? playersResult.rows.find(p => p.id === actor.playerId) : null;
   let ownProfile=null;
   if(own){const {decryptSensitive}=require('../security');ownProfile={paymentMethod:own.preferred_payment_method,paymentNumber:own.payment_details_ciphertext?decryptSensitive(own.payment_details_ciphertext):'',notifications:own.notification_preferences||{inApp:true,whatsapp:false,email:false}};}
+  let ownProfile=null;
+  if(own){const {decryptSensitive}=require('../security');ownProfile={paymentMethod:own.preferred_payment_method,paymentNumber:own.payment_details_ciphertext?decryptSensitive(own.payment_details_ciphertext):'',notifications:own.notification_preferences||{inApp:true,whatsapp:false,email:false}};}
   const referralPhones = ['founder','verification_admin','support_admin'].includes(actor.role);
   let referrals = referralsResult.rows;
   if (playerRole) referrals = referrals.filter(r => r.ambassador_player_id === actor.playerId);
@@ -148,18 +150,18 @@ async function getPlatformState(actor) {
   return {
     user:{ id:actor.id, username:actor.username, role:actor.role, displayName:actor.displayName },
     player:own ? {
-      ...publicPlayer(own), rank:rankFor(lifetime).name, seasonalRank:rankFor(seasonal).name,
+      ...publicPlayer(own), ...ownProfile, rank:rankFor(lifetime).name, seasonalRank:rankFor(seasonal).name,
       nextRank, commissionBalance:Math.max(0,Number(own.commission_earned||0)-Number(own.commission_paid||0))
     } : null,
-    season:seasonResult.rows[0] || null,
+    season:seasonResult.rows[0] ? {id:seasonResult.rows[0].id,name:seasonResult.rows[0].name,startAt:seasonResult.rows[0].starts_at,endAt:seasonResult.rows[0].ends_at,status:seasonResult.rows[0].status} : null,
     players, leaderboard:board, referrals,
     users:usersResult.rows.map(u=>({id:u.id,username:u.username,role:u.role,displayName:u.display_name,playerId:u.player_id})),
     paymentBatches:batches,
     prizeReserve:Math.max(0,contributed-Number(committed.rows[0]?.amount||0)),
-    prizeLedger:[], contributions:contributionResult.rows,
-    audit:auditResult.rows, notifications:notificationResult.rows,
-    achievements:achievementResult.rows, settings, seasons:seasonListResult.rows,
-    suspensions:suspensionResult.rows, appeals:appealResult.rows
+    prizeLedger:[], contributions,
+    audit, notifications,
+    achievements:achievementResult.rows.map(row=>({id:row.id,playerId:row.player_id,name:row.achievement_code,at:row.awarded_at})), settings, seasons,
+    suspensions, appeals
   };
 }
 

@@ -78,10 +78,11 @@ async function handlePostgresApi(req, res, url) {
     if (method === 'POST' && route === '/api/referrals') {
       const user = requireRole(await actor(req), ['distributor','founder']);
       const input = await readBody(req);
-      if (!input.ambassadorId && input.referralCode) {
+      const ambassadorLookup = clean(input.ambassadorId || input.referralCode);
+      if (ambassadorLookup) {
         const found = await getPool().query(
-          'SELECT id FROM players WHERE upper(referral_code)=upper($1) AND status=$2 LIMIT 1',
-          [clean(input.referralCode), 'active']
+          'SELECT id FROM players WHERE (id=$1 OR upper(referral_code)=upper($1)) AND status=$2 LIMIT 1',
+          [ambassadorLookup, 'active']
         );
         input.ambassadorId = found.rows[0]?.id || '';
       }

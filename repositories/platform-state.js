@@ -58,7 +58,7 @@ async function getPlatformState(actor) {
         LEFT JOIN LATERAL (SELECT SUM(amount) AS lifetime_xp FROM xp_transactions WHERE player_id=p.id) x ON TRUE
         LEFT JOIN player_season_stats ss ON ss.player_id=p.id AND ss.season_id=(SELECT id FROM seasons WHERE status='active' LIMIT 1)
         LEFT JOIN LATERAL (SELECT SUM(amount) FILTER (WHERE transaction_type='earned') AS earned,
-                                  SUM(amount) FILTER (WHERE transaction_type='paid') AS paid
+                                  SUM(amount) FILTER (WHERE transaction_type='paid' AND status='processed') AS paid
                              FROM commission_transactions WHERE player_id=p.id) c ON TRUE
        ORDER BY p.created_at`),
     pool.query(`
@@ -123,6 +123,8 @@ async function getPlatformState(actor) {
     b.seasonalXP-a.seasonalXP || a.createdAt-b.createdAt || b.verifiedReferrals-a.verifiedReferrals
   ).map((p,index) => ({ ...p, rankName: rankFor(p.lifetimeXP).name, position: index+1 }));
   const own = actor.playerId ? playersResult.rows.find(p => p.id === actor.playerId) : null;
+  let ownProfile=null;
+  if(own){const {decryptSensitive}=require('../security');ownProfile={paymentMethod:own.preferred_payment_method,paymentNumber:own.payment_details_ciphertext?decryptSensitive(own.payment_details_ciphertext):'',notifications:own.notification_preferences||{inApp:true,whatsapp:false,email:false}};}
   const referralPhones = ['founder','verification_admin','support_admin'].includes(actor.role);
   let referrals = referralsResult.rows;
   if (playerRole) referrals = referrals.filter(r => r.ambassador_player_id === actor.playerId);

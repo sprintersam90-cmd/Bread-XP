@@ -75,7 +75,7 @@ async function getPlatformState(actor) {
     pool.query(`SELECT COALESCE(SUM(reserve_allocation),0)::numeric AS contributed FROM prize_contributions`),
     finance ? pool.query('SELECT * FROM prize_contributions ORDER BY recorded_at DESC') : Promise.resolve({ rows: [] }),
     founder ? pool.query('SELECT * FROM audit_logs ORDER BY occurred_at DESC LIMIT 150') : Promise.resolve({ rows: [] }),
-    founder ? pool.query('SELECT id, username, role, display_name, player_id FROM accounts LEFT JOIN players ON players.account_id=accounts.id ORDER BY accounts.created_at') : Promise.resolve({ rows: [] })
+    founder ? pool.query('SELECT accounts.id, accounts.username, accounts.role, accounts.display_name, players.id AS player_id FROM accounts LEFT JOIN players ON players.account_id=accounts.id ORDER BY accounts.created_at') : Promise.resolve({ rows: [] })
   ]);
 
   const players = playersResult.rows.map(row => publicPlayer(row, finance));

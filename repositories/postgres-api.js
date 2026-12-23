@@ -6,7 +6,7 @@ const { createSession, findSession, revokeSession } = require('./sessions');
 const { getPlatformState } = require('./platform-state');
 const { submitReferral, decideReferral, resolveReferralDispute } = require('./referrals');
 const { getPool, withTransaction } = require('../db');
-const { encryptSensitive, decryptSensitive, lookupHash, normalizePhone } = require('../security');
+const { encryptSensitive, decryptSensitive, lookupHash, normalizePhone, passwordHash } = require('../security');
 
 const COOKIE = 'bread_sid';
 const clean = value => String(value ?? '').trim();
@@ -686,6 +686,78 @@ async function handlePostgresApi(req, res, url) {
         return {id:s.rows[0].id,pending:p.rows[0].count};
       });
       return sendJson(res,200,{ok:true,pending:result.pending,season:result});
+    }
+
+
+    if(method==='POST'&&route==='/api/finance/batch'){
+      const user=requireRole(await actor(req),['finance_admin','founder']);
+      const batch=await withTransaction(async client=>{
+        const pause=await client.query("SELECT setting_value FROM system_settings WHERE setting_key='globalPause'");
+        if(pause.rows[0]?.setting_value===true)throw Object.assign(new Error('Global Pause prevents payment batch preparation.'),{status:423});
+        const disputed=await client.query("SELECT DISTINCT ambassador_player_id FROM referral_submissions WHERE status='disputed'");
+        const excluded=disputed.rows.map(x=>x.ambassador_player_id);
+        const due=await client.query(
+          "SELECT p.id,p.preferred_payment_method,p.payment_details_ciphertext,COALESCE(SUM(c.amount) FILTER(WHERE c.transaction_type='earned' AND c.status='outstanding'),0)-COALESCE(SUM(c.amount) FILTER(WHERE c.transaction_type='adjustment' AND c.status='outstanding'),0) AS due FROM players p JOIN commission_transactions c ON c.player_id=p.id WHERE p.status='active' AND NOT(p.id=ANY($1::text[])) GROUP BY p.id,p.preferred_payment_method,p.payment_details_ciphertext HAVING COALESCE(SUM(c.amount) FILTER(WHERE c.transaction_type='earned' AND c.status='outstanding'),0)>COALESCE(SUM(c.amount) FILTER(WHERE c.transaction_type='paid' AND c.status='paid'),0) ORDER BY p.id FOR UPDATE OF p",[excluded]);
+        if(!due.rowCount)throw Object.assign(new Error('There are no eligible outstanding commissions.'),{status:400});
+        const id='PAY_'+crypto.randomBytes(8).toString('hex');let total=0;
+        for(const item of due.rows){
+          const amount=Number(item.due);if(!(amount>0))continue;
+          total+=amount;
+          await client.query("INSERT INTO payment_batch_items(id,batch_id,player_id,amount,payment_method,payment_details_ciphertext,status) VALUES($1,$2,$3,$4,$5,$6,'pending')",['PBI_'+crypto.randomBytes(8).toString('hex'),id,item.id,amount,item.preferred_payment_method,item.payment_details_ciphertext]);
+        }
+        if(!(total>0))throw Object.assign(new Error('There are no positive outstanding commissions.'),{status:400});
+        await client.query("INSERT INTO payment_batches(id,status,total_amount,created_by) VALUES($1,'awaiting_founder_approval',$2,$3)",[id,total,user.id]);
+        await client.query("INSERT INTO audit_logs(id,actor_account_id,actor_role,action,target_type,target_id,details) VALUES($1,$2,$3,'PAYMENT_BATCH_PREPARED','payment_batch',$4,$5::jsonb)",['AUD_'+crypto.randomBytes(8).toString('hex'),user.id,user.role,id,JSON.stringify({total,items:due.rowCount})]);
+        return {id,total,status:'awaiting_founder_approval'};
+      });
+      return sendJson(res,201,{ok:true,batch});
+    }
+    const batchApproveRoute=route.match(/^\\/api\\/finance\\/batch\\/([^/]+)\\/approve$/);
+    if(method==='POST'&&batchApproveRoute){
+      const user=requireRole(await actor(req),['founder']),id=decodeURIComponent(batchApproveRoute[1]);
+      const result=await withTransaction(async client=>{
+        const b=await client.query("SELECT id,status,total_amount FROM payment_batches WHERE id=$1 FOR UPDATE",[id]);
+        if(!b.rowCount||b.rows[0].status!=='awaiting_founder_approval')throw Object.assign(new Error('Batch not found or not awaiting approval.'),{status:404});
+        await client.query("UPDATE payment_batches SET status='approved_for_processing',approved_by=$2,approved_at=now() WHERE id=$1",[id,user.id]);
+        await client.query("INSERT INTO audit_logs(id,actor_account_id,actor_role,action,target_type,target_id,details) VALUES($1,$2,$3,'PAYMENT_BATCH_APPROVED','payment_batch',$4,$5::jsonb)",['AUD_'+crypto.randomBytes(8).toString('hex'),user.id,user.role,id,JSON.stringify({total:Number(b.rows[0].total_amount)})]);
+        return {id,status:'approved_for_processing',total:Number(b.rows[0].total_amount)};
+      });
+      return sendJson(res,200,{ok:true,batch:result});
+    }
+    const batchProcessRoute=route.match(/^\\/api\\/finance\\/batch\\/([^/]+)\\/mark-processed$/);
+    if(method==='POST'&&batchProcessRoute){
+      const user=requireRole(await actor(req),['finance_admin','founder']),input=await readBody(req),evidence=clean(input.evidence),id=decodeURIComponent(batchProcessRoute[1]);
+      if(evidence.length<3)throw Object.assign(new Error('Add a real transaction reference after the transfer has been completed.'),{status:400});
+      const result=await withTransaction(async client=>{
+        const b=await client.query("SELECT id,status FROM payment_batches WHERE id=$1 FOR UPDATE",[id]);
+        if(!b.rowCount||b.rows[0].status!=='approved_for_processing')throw Object.assign(new Error('Approved payment batch not found.'),{status:404});
+        const items=await client.query("SELECT i.id,i.player_id,i.amount,p.status AS player_status FROM payment_batch_items i JOIN players p ON p.id=i.player_id WHERE i.batch_id=$1 ORDER BY i.player_id FOR UPDATE OF i,p",[id]);
+        let paid=0,held=0;
+        for(const item of items.rows){
+          const dispute=await client.query("SELECT EXISTS(SELECT 1 FROM referral_submissions WHERE ambassador_player_id=$1 AND status='disputed') AS has_dispute",[item.player_id]);
+          if(item.player_status!=='active'||dispute.rows[0].has_dispute){await client.query("UPDATE payment_batch_items SET status='held',failure_reason=$2 WHERE id=$1",[item.id,item.player_status!=='active'?'Player suspended':'Referral dispute']);held+=Number(item.amount);continue;}
+          await client.query("UPDATE payment_batch_items SET status='processed',provider_reference=$2 WHERE id=$1",[item.id,evidence]);
+          const commissions=await client.query("UPDATE commission_transactions SET status='paid',payment_batch_id=$2 WHERE player_id=$1 AND transaction_type='earned' AND status='outstanding' RETURNING amount",[item.player_id,id]);
+          const sum=commissions.rows.reduce((n,x)=>n+Number(x.amount),0);paid+=Math.min(sum,Number(item.amount));
+          await client.query("INSERT INTO commission_transactions(id,player_id,payment_batch_id,amount,transaction_type,status,idempotency_key,actor_account_id,note) VALUES($1,$2,$3,$4,'paid','paid',$5,$6,$7)",['COM_'+crypto.randomBytes(8).toString('hex'),item.player_id,id,item.amount,'batch-paid:'+id+':'+item.player_id,user.id,evidence]);
+        }
+        await client.query("UPDATE payment_batches SET status='processed',paid_amount=$2,held_amount=$3,processed_at=now(),evidence_reference=$4 WHERE id=$1",[id,paid,held,evidence]);
+        await client.query("INSERT INTO audit_logs(id,actor_account_id,actor_role,action,target_type,target_id,details) VALUES($1,$2,$3,'PAYMENT_BATCH_PROCESSED','payment_batch',$4,$5::jsonb)",['AUD_'+crypto.randomBytes(8).toString('hex'),user.id,user.role,id,JSON.stringify({paid,held,evidence,warning:'External transfer must have been completed before recording.'})]);
+        return {id,status:'processed',paidAmount:paid,heldAmount:held};
+      });
+      return sendJson(res,200,{ok:true,batch:result});
+    }
+    if(method==='POST'&&route==='/api/founder/add-admin'){
+      const user=requireRole(await actor(req),['founder']),input=await readBody(req),username=clean(input.username).toLowerCase(),password=String(input.password||''),role=clean(input.role),displayName=clean(input.displayName)||username;
+      if(!/^[a-z0-9._-]{3,32}$/.test(username)||password.length<12||!['verification_admin','support_admin','finance_admin','distributor'].includes(role))throw Object.assign(new Error('Use a 3–32 character username, a password of at least 12 characters, and a valid administrator role.'),{status:400});
+      const saved=await withTransaction(async client=>{
+        const id='U_'+crypto.randomBytes(8).toString('hex');
+        try{await client.query("INSERT INTO accounts(id,username,password_hash,role,display_name) VALUES($1,$2,$3,$4,$5)",[id,username,passwordHash(password),role,displayName]);}
+        catch(e){if(e.code==='23505')throw Object.assign(new Error('That username is already in use.'),{status:409});throw e;}
+        await client.query("INSERT INTO audit_logs(id,actor_account_id,actor_role,action,target_type,target_id,details) VALUES($1,$2,$3,'ADMIN_ACCOUNT_CREATED','account',$4,$5::jsonb)",['AUD_'+crypto.randomBytes(8).toString('hex'),user.id,user.role,id,JSON.stringify({username,role})]);
+        return {id,username,role,displayName};
+      });
+      return sendJson(res,201,{ok:true,user:saved});
     }
 
     if (route.startsWith('/api/')) {

@@ -83,11 +83,12 @@ async function getPlatformState(actor) {
     b.seasonalXP-a.seasonalXP || a.createdAt-b.createdAt || b.verifiedReferrals-a.verifiedReferrals
   ).map((p,index) => ({ ...p, rankName: rankFor(p.lifetimeXP).name, position: index+1 }));
   const own = actor.playerId ? playersResult.rows.find(p => p.id === actor.playerId) : null;
+  const referralPhones = ['founder','verification_admin','support_admin'].includes(actor.role);
   let referrals = referralsResult.rows;
   if (playerRole) referrals = referrals.filter(r => r.ambassador_player_id === actor.playerId);
   else if (actor.role === 'distributor') referrals = referrals.filter(r => r.submitted_by === actor.id);
   referrals = referrals.map(r => ({
-    id:r.id, customerName:r.customer_name, customerPhone:'PRIVATE',
+    id:r.id, customerName:r.customer_name, customerPhone:referralPhones ? require('../security').decryptSensitive(r.customer_phone_ciphertext) : 'PRIVATE',
     ambassadorId:r.ambassador_player_id, ambassadorUsername:r.ambassador_username,
     referralCode:r.referral_code, campus:r.campus, purchaseLoaves:r.purchase_loaves,
     purchaseAmount:Number(r.purchase_amount), purchaseAt:r.purchase_at, submittedAt:r.submitted_at,

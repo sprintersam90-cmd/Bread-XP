@@ -78,6 +78,46 @@ async function getPlatformState(actor) {
     founder ? pool.query('SELECT accounts.id, accounts.username, accounts.role, accounts.display_name, players.id AS player_id FROM accounts LEFT JOIN players ON players.account_id=accounts.id ORDER BY accounts.created_at') : Promise.resolve({ rows: [] })
   ]);
 
+
+  const batchIds=batchResult.rows.map(row=>row.id);
+  const batchItems=batchIds.length?await pool.query(
+    `SELECT i.*,p.gaming_username FROM payment_batch_items i JOIN players p ON p.id=i.player_id
+      WHERE i.batch_id=ANY($1::text[]) ORDER BY i.batch_id,i.player_id`,[batchIds]
+  ):{rows:[]};
+  const batches=batchResult.rows.map(row=>({
+    id:row.id,status:row.status,total:Number(row.total_amount),paidTotal:Number(row.paid_amount||0),
+    heldAmount:Number(row.held_amount||0),createdAt:row.created_at,approvedAt:row.approved_at,
+    processedAt:row.processed_at,evidence:row.evidence_reference,
+    items:batchItems.rows.filter(item=>item.batch_id===row.id).map(item=>({
+      id:item.id,playerId:item.player_id,player:item.gaming_username,amount:Number(item.amount),
+      channel:item.payment_method,status:item.status,providerReference:item.provider_reference,
+      holdReason:item.failure_reason
+    }))
+  }));
+  const seasons=seasonListResult.rows.map(row=>({
+    id:row.id,number:row.season_number,name:row.name,startAt:row.starts_at,endAt:row.ends_at,
+    status:row.status,closedAt:row.closed_at,approvedAt:row.founder_approved_at
+  }));
+  const notifications=notificationResult.rows.map(row=>({
+    id:row.id,type:row.category,message:row.message,at:row.created_at,readAt:row.read_at
+  }));
+  const appeals=appealResult.rows.map(row=>({
+    id:row.id,playerId:row.player_id,reason:row.statement,at:row.submitted_at,status:row.status,
+    decidedAt:row.decided_at,decidedBy:row.decided_by,decisionNote:row.decision_note
+  }));
+  const suspensions=suspensionResult.rows.map(row=>({
+    id:row.id,playerId:row.player_id,reason:row.reason,at:row.suspended_at,by:row.suspended_by,
+    permanent:row.is_permanent,appealDeadline:row.appeal_deadline,liftedAt:row.lifted_at
+  }));
+  const audit=auditResult.rows.map(row=>({
+    id:row.id,actor:row.actor_account_id||'system',role:row.actor_role,action:row.action,
+    target:row.target_id,details:row.details,at:row.occurred_at
+  }));
+  const contributions=contributionResult.rows.map(row=>({
+    id:row.id,grossProfit:Number(row.gross_profit),referralCommissions:Number(row.referral_commissions),
+    operatingCosts:Number(row.operating_costs),contribution:Number(row.contribution),
+    allocation:Number(row.reserve_allocation),at:row.recorded_at,createdBy:row.recorded_by
+  }));
   const players = playersResult.rows.map(row => publicPlayer(row, finance));
   const board = players.filter(p => p.status === 'active').sort((a,b) =>
     b.seasonalXP-a.seasonalXP || a.createdAt-b.createdAt || b.verifiedReferrals-a.verifiedReferrals
@@ -112,7 +152,7 @@ async function getPlatformState(actor) {
     season:seasonResult.rows[0] || null,
     players, leaderboard:board, referrals,
     users:usersResult.rows.map(u=>({id:u.id,username:u.username,role:u.role,displayName:u.display_name,playerId:u.player_id})),
-    paymentBatches:batchResult.rows,
+    paymentBatches:batches,
     prizeReserve:Math.max(0,contributed-Number(committed.rows[0]?.amount||0)),
     prizeLedger:[], contributions:contributionResult.rows,
     audit:auditResult.rows, notifications:notificationResult.rows,

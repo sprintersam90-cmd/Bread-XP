@@ -92,8 +92,8 @@ async function getPlatformState(actor) {
     referralCode:r.referral_code, campus:r.campus, purchaseLoaves:r.purchase_loaves,
     purchaseAmount:Number(r.purchase_amount), purchaseAt:r.purchase_at, submittedAt:r.submitted_at,
     status:r.status, isLate:r.is_late, evidenceType:r.evidence_type,
-    evidenceReference:r.evidence_reference, rewardsHeld:r.rewards_held,
-    disputeGroupId:r.dispute_group_id, decisionNote:r.decision_note
+    evidenceReference:r.evidence_reference, evidence:r.evidence_reference, rewardsHeld:r.rewards_held,
+    disputeGroupId:r.dispute_group_id, disputeId:r.dispute_group_id, decisionNote:r.decision_note
   }));
   const settings = Object.fromEntries(settingsResult.rows.map(r => [r.setting_key, r.setting_value]));
   const lifetime = own ? Number(own.lifetime_xp || 0) : 0;

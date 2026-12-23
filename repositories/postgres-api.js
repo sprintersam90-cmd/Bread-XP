@@ -20,7 +20,7 @@ function sendJson(res, status, value, extra = {}) {
   res.end(JSON.stringify(value));
 }
 function setSessionCookie(res, token, maxAge = 43200) {
-  res.setHeader('Set-Cookie', COOKIE + '=' + encodeURIComponent(token) + '; HttpOnly; SameSite=Lax; Path=/; Max-Age=' + maxAge + (process.env.NODE_ENV === 'production' ? '; Secure' : ''));
+  res.setHeader('Set-Cookie', COOKIE + '=' + encodeURIComponent(token) + '; HttpOnly; SameSite=Lax; Path=/; Max-Age=' + maxAge + (['production','staging'].includes(process.env.NODE_ENV) ? '; Secure' : ''));
 }
 async function readBody(req) {
   let raw = '';

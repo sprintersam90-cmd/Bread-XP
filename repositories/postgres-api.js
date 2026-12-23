@@ -45,6 +45,10 @@ async function handlePostgresApi(req, res, url) {
   const route = url.pathname;
   const method = req.method;
   try {
+    if (method === 'GET' && route === '/api/health') {
+      await getPool().query('SELECT 1');
+      return sendJson(res, 200, {ok:true, service:'Bread XP', storage:'postgres'});
+    }
     if (method === 'GET' && route === '/api/health/db') {
       const result = await getPool().query('SELECT current_database() AS database, now() AS server_time');
       return sendJson(res, 200, { ok:true, database:result.rows[0].database, serverTime:result.rows[0].server_time, storage:'postgres' });

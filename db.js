@@ -18,6 +18,18 @@ function resolveSslConfig({ databaseUrl = '', pgSslMode = '', nodeEnv = '' } = {
   return false;
 }
 
+function validateIdempotencyKey(key) {
+  if (key === undefined || key === null || key === '') return null;
+  if (typeof key !== 'string') {
+    throw Object.assign(new Error('Invalid Idempotency-Key.'), { status: 400 });
+  }
+  const trimmed = key.trim();
+  if (!trimmed || trimmed.length > 128) {
+    throw Object.assign(new Error('Idempotency-Key must be between 1 and 128 characters.'), { status: 400 });
+  }
+  return trimmed;
+}
+
 function createStore(options = {}) {
   const databaseUrl = options.databaseUrl ?? process.env.DATABASE_URL ?? '';
   const pgSslMode = options.pgSslMode ?? process.env.PGSSLMODE ?? '';
@@ -25,12 +37,26 @@ function createStore(options = {}) {
   const dataDir = options.dataDir ?? process.env.BREAD_XP_DATA_DIR ?? path.join(__dirname, 'data');
   const dbFile = path.join(dataDir, 'bread-xp.json');
 
+  let currentState = null;
+
   if (!databaseUrl) {
     const sessions = new Map();
-    return {
+    let txQueue = Promise.resolve();
+
+    async function saveJsonFile(state) {
+      fs.mkdirSync(dataDir, { recursive: true });
+      const tmp = `${dbFile}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(state, null, 2));
+      fs.renameSync(tmp, dbFile);
+    }
+
+    const store = {
       mode: 'json',
       dataDir,
       dbFile,
+      getState() {
+        return currentState;
+      },
       async init(seedFn) {
         fs.mkdirSync(dataDir, { recursive: true });
         let state;
@@ -40,16 +66,58 @@ function createStore(options = {}) {
           console.error('Database file invalid:', err);
           state = seedFn();
         }
+        if (!state.idempotencyKeys) state.idempotencyKeys = {};
+        currentState = state;
         if (!fs.existsSync(dbFile)) {
-          await this.saveState(state);
+          await saveJsonFile(state);
         }
-        return state;
+        return currentState;
       },
       async saveState(state) {
-        fs.mkdirSync(dataDir, { recursive: true });
-        const tmp = `${dbFile}.tmp`;
-        fs.writeFileSync(tmp, JSON.stringify(state, null, 2));
-        fs.renameSync(tmp, dbFile);
+        if (!state.idempotencyKeys) state.idempotencyKeys = {};
+        currentState = state;
+        await saveJsonFile(state);
+      },
+      async runTransaction(fn) {
+        const run = async () => {
+          const snapshot = structuredClone(currentState);
+          const working = structuredClone(currentState);
+          if (!working.idempotencyKeys) working.idempotencyKeys = {};
+          const tx = { state: working, mode: 'json' };
+          try {
+            const result = await fn(tx);
+            currentState = tx.state;
+            await saveJsonFile(currentState);
+            return result;
+          } catch (err) {
+            currentState = snapshot;
+            throw err;
+          }
+        };
+        const next = txQueue.then(run, run);
+        txQueue = next.catch(() => {});
+        return next;
+      },
+      async withIdempotency({ key, scope, tx, run }) {
+        const validKey = validateIdempotencyKey(key);
+        if (!validKey) return await run();
+        if (!tx) {
+          return await store.runTransaction(innerTx => store.withIdempotency({ key: validKey, scope, tx: innerTx, run }));
+        }
+        if (!tx.state.idempotencyKeys) tx.state.idempotencyKeys = {};
+        const scopedKey = `${scope}:${validKey}`;
+        const existing = tx.state.idempotencyKeys[scopedKey];
+        if (existing) {
+          return existing.response_json;
+        }
+        const result = await run();
+        tx.state.idempotencyKeys[scopedKey] = {
+          key: validKey,
+          scope,
+          response_json: result,
+          created_at: new Date().toISOString()
+        };
+        return result;
       },
       async createSession(user, ttlSeconds = 43200) {
         const sid = crypto.randomBytes(32).toString('hex');
@@ -78,6 +146,7 @@ function createStore(options = {}) {
       },
       async close() {}
     };
+    return store;
   }
 
   const { Pool } = require('pg');
@@ -102,9 +171,28 @@ function createStore(options = {}) {
     }
   }
 
-  return {
+  async function saveWithClient(client, state) {
+    await syncAccounts(client, state.users || []);
+    const actorId =
+      (state.users || []).find(u => u.role === 'founder')?.id ||
+      (state.users || [])[0]?.id;
+    await client.query(
+      `INSERT INTO system_settings (setting_key, setting_value, effective_at, changed_by)
+       VALUES ('bread_xp_state', $1::jsonb, now(), $2)
+       ON CONFLICT (setting_key) DO UPDATE SET
+         setting_value = EXCLUDED.setting_value,
+         effective_at = now(),
+         changed_by = EXCLUDED.changed_by`,
+      [JSON.stringify(state), actorId]
+    );
+  }
+
+  const store = {
     mode: 'postgres',
     pool,
+    getState() {
+      return currentState;
+    },
     async init(seedFn) {
       const schemaSql = fs.readFileSync(path.join(__dirname, 'schema.sql'), 'utf8');
       await pool.query(schemaSql);
@@ -112,36 +200,69 @@ function createStore(options = {}) {
         `SELECT setting_value FROM system_settings WHERE setting_key = 'bread_xp_state'`
       );
       if (existing.rows.length > 0) {
-        return existing.rows[0].setting_value;
+        currentState = existing.rows[0].setting_value;
+        return currentState;
       }
       const initialState = seedFn();
       await this.saveState(initialState);
-      return initialState;
+      return currentState;
     },
     async saveState(state) {
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
-        await syncAccounts(client, state.users || []);
-        const actorId =
-          (state.users || []).find(u => u.role === 'founder')?.id ||
-          (state.users || [])[0]?.id;
-        await client.query(
-          `INSERT INTO system_settings (setting_key, setting_value, effective_at, changed_by)
-           VALUES ('bread_xp_state', $1::jsonb, now(), $2)
-           ON CONFLICT (setting_key) DO UPDATE SET
-             setting_value = EXCLUDED.setting_value,
-             effective_at = now(),
-             changed_by = EXCLUDED.changed_by`,
-          [JSON.stringify(state), actorId]
-        );
+        await saveWithClient(client, state);
         await client.query('COMMIT');
+        currentState = state;
       } catch (err) {
         await client.query('ROLLBACK');
         throw err;
       } finally {
         client.release();
       }
+    },
+    async runTransaction(fn) {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const res = await client.query(
+          `SELECT setting_value FROM system_settings WHERE setting_key = 'bread_xp_state' FOR UPDATE`
+        );
+        const state = res.rows[0]?.setting_value || structuredClone(currentState);
+        const tx = { state, client, mode: 'postgres' };
+        const result = await fn(tx);
+        await saveWithClient(client, tx.state);
+        await client.query('COMMIT');
+        currentState = tx.state;
+        return result;
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw err;
+      } finally {
+        client.release();
+      }
+    },
+    async withIdempotency({ key, scope, tx, run }) {
+      const validKey = validateIdempotencyKey(key);
+      if (!validKey) return await run();
+      if (!tx) {
+        return await store.runTransaction(innerTx => store.withIdempotency({ key: validKey, scope, tx: innerTx, run }));
+      }
+      const scopedKey = `${scope}:${validKey}`;
+      const existing = await tx.client.query(
+        `SELECT response_json FROM idempotency_keys WHERE key = $1 AND scope = $2`,
+        [scopedKey, scope]
+      );
+      if (existing.rows.length > 0) {
+        return existing.rows[0].response_json;
+      }
+      const result = await run();
+      await tx.client.query(
+        `INSERT INTO idempotency_keys (key, scope, response_json, created_at)
+         VALUES ($1, $2, $3::jsonb, now())`,
+        [scopedKey, scope, JSON.stringify(result)]
+      );
+      return result;
     },
     async createSession(user, ttlSeconds = 43200) {
       const sid = crypto.randomBytes(32).toString('hex');
@@ -170,6 +291,7 @@ function createStore(options = {}) {
       await pool.end();
     }
   };
+  return store;
 }
 
-module.exports = { createStore, resolveSslConfig };
+module.exports = { createStore, resolveSslConfig, validateIdempotencyKey };

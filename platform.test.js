@@ -15,8 +15,8 @@ async function freePort(){
     const s=net.createServer(); s.once('error',reject); s.listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>resolve(p));});
   });
 }
-async function request(route,{method='GET',body,cookie}={}){
-  const res=await fetch(base+route,{method,headers:{...(body?{'content-type':'application/json'}:{}),...(cookie?{cookie}: {})},body:body?JSON.stringify(body):undefined});
+async function request(route,{method='GET',body,cookie,headers={}}={}){
+  const res=await fetch(base+route,{method,headers:{...(body?{'content-type':'application/json'}:{}),...(cookie?{cookie}: {}),...headers},body:body?JSON.stringify(body):undefined});
   const data=await res.json().catch(()=>({}));
   const setCookie=res.headers.get('set-cookie');
   return {status:res.status,data,setCookie};
@@ -140,4 +140,70 @@ test('db.js JSON fallback mode persists state and enforces session create/lookup
   }finally{
     fs.rmSync(tmpDir,{recursive:true,force:true});
   }
+});
+
+test('concurrent and repeated Idempotency-Key on referral approval awards +100 XP and +GH₵1 once',async()=>{
+  const distributor=await login('distributor','Bread2027!');
+  const verification=await login('verify','Verify2027!');
+  const playerCookie=await login('shadowx','Player2027!');
+  const before=(await request('/api/state',{cookie:playerCookie})).data.player;
+
+  const submitted=await request('/api/referrals',{method:'POST',cookie:distributor,body:{customerName:'Idem Customer',customerPhone:'0209998010',ambassadorId:'BP-0001',purchaseLoaves:2,purchaseAmount:30,purchaseAt:new Date().toISOString(),evidence:'Idem till record'}});
+  assert.equal(submitted.status,201);
+  const rid=submitted.data.referral.id;
+  const idemKey=`approve-${rid}-once`;
+
+  const [r1,r2]=await Promise.all([
+    request(`/api/referrals/${rid}/decision`,{method:'POST',cookie:verification,headers:{'Idempotency-Key':idemKey},body:{decision:'approve',note:'Concurrent 1'}}),
+    request(`/api/referrals/${rid}/decision`,{method:'POST',cookie:verification,headers:{'Idempotency-Key':idemKey},body:{decision:'approve',note:'Concurrent 2'}})
+  ]);
+  assert.equal(r1.status,200,JSON.stringify(r1.data));
+  assert.equal(r2.status,200,JSON.stringify(r2.data));
+  assert.equal(r1.data.referral.id,r2.data.referral.id);
+
+  const r3=await request(`/api/referrals/${rid}/decision`,{method:'POST',cookie:verification,headers:{'Idempotency-Key':idemKey},body:{decision:'approve'}});
+  assert.equal(r3.status,200);
+
+  const after=(await request('/api/state',{cookie:playerCookie})).data.player;
+  assert.equal(after.lifetimeXP,before.lifetimeXP+100);
+  assert.equal(after.commissionEarned,before.commissionEarned+1);
+
+  const oversized=await request(`/api/referrals/${rid}/decision`,{method:'POST',cookie:verification,headers:{'Idempotency-Key':'x'.repeat(129)},body:{decision:'approve'}});
+  assert.equal(oversized.status,400);
+});
+
+test('store.runTransaction rolls back partial mutations on error',async()=>{
+  const tmpDir=fs.mkdtempSync(path.join(os.tmpdir(),'bread-xp-tx-'));
+  try{
+    const store=createStore({databaseUrl:'',dataDir:tmpDir});
+    await store.init(()=>({meta:{counter:0},players:[{id:'BP-1',lifetimeXP:100}],idempotencyKeys:{}}));
+    await assert.rejects(
+      store.runTransaction(async tx=>{
+        tx.state.players[0].lifetimeXP=999;
+        tx.state.meta.counter=42;
+        throw new Error('simulated failure');
+      }),
+      /simulated failure/
+    );
+    assert.equal(store.getState().players[0].lifetimeXP,100);
+    assert.equal(store.getState().meta.counter,0);
+    const disk=JSON.parse(fs.readFileSync(path.join(tmpDir,'bread-xp.json'),'utf8'));
+    assert.equal(disk.players[0].lifetimeXP,100);
+    assert.equal(disk.meta.counter,0);
+  }finally{
+    fs.rmSync(tmpDir,{recursive:true,force:true});
+  }
+});
+
+test('duplicate Idempotency-Key on POST /api/finance/batch does not create a second batch',async()=>{
+  const finance=await login('finance','Finance2027!');
+  const beforeCount=(await request('/api/state',{cookie:finance})).data.paymentBatches.length;
+  const key='batch-idem-key-1';
+  const first=await request('/api/finance/batch',{method:'POST',cookie:finance,headers:{'Idempotency-Key':key},body:{}});
+  assert.equal(first.status,201,JSON.stringify(first.data));
+  const second=await request('/api/finance/batch',{method:'POST',cookie:finance,headers:{'Idempotency-Key':key},body:{}});
+  assert.equal(second.status,201,JSON.stringify(second.data));
+  assert.equal(second.data.batch.id,first.data.batch.id);
+  const afterCount=(await request('/api/state',{cookie:finance})).data.paymentBatches.length;
+  assert.equal(afterCount,beforeCount+1);
 });

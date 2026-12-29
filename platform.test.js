@@ -6,6 +6,7 @@ const net = require('node:net');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { createStore, resolveSslConfig } = require('./db');
 
 let child, base, dataDir;
 const cookies = new Map();
@@ -89,4 +90,54 @@ test('Founder pause blocks new referral submissions',async()=>{
   const blocked=await request('/api/referrals',{method:'POST',cookie:distributor,body:{customerName:'Paused Customer',customerPhone:'0209998003',ambassadorId:'BP-0001',purchaseLoaves:1,purchaseAmount:15,purchaseAt:new Date().toISOString()}});
   assert.equal(blocked.status,423);
   await request('/api/founder/pause',{method:'POST',cookie:founder,body:{paused:false}});
+});
+
+test('schema.sql defines required tables, columns, and reconciled CHECK constraints',()=>{
+  const schema=fs.readFileSync(path.join(__dirname,'schema.sql'),'utf8');
+  assert.match(schema,/CREATE TABLE IF NOT EXISTS sessions\s*\(/);
+  assert.match(schema,/sid TEXT PRIMARY KEY/);
+  assert.match(schema,/expires_at TIMESTAMPTZ NOT NULL/);
+  assert.match(schema,/revoked_at TIMESTAMPTZ/);
+  assert.match(schema,/CREATE TABLE IF NOT EXISTS idempotency_keys\s*\(/);
+  assert.match(schema,/commission_debt NUMERIC\(12,2\) NOT NULL DEFAULT 0/);
+  assert.match(schema,/referral_verified_after_dispute/);
+  assert.match(schema,/dispute_reversal/);
+  assert.match(schema,/processed_demo/);
+  assert.match(schema,/CREATE TABLE IF NOT EXISTS suspension_appeals\s*\([\s\S]*suspension_id TEXT REFERENCES suspensions\(id\)/);
+  assert.match(schema,/CREATE TABLE IF NOT EXISTS audit_logs\s*\([\s\S]*actor_account_id TEXT REFERENCES accounts\(id\)/);
+});
+
+test('db.js JSON fallback mode persists state and enforces session create/lookup/expiry/delete',async()=>{
+  const tmpDir=fs.mkdtempSync(path.join(os.tmpdir(),'bread-xp-db-'));
+  try{
+    const store=createStore({databaseUrl:'',dataDir:tmpDir});
+    assert.equal(store.mode,'json');
+    const initial=await store.init(()=>({meta:{version:'1.0.0'},users:[{id:'U-1',username:'tester',role:'player'}]}));
+    assert.equal(initial.users[0].username,'tester');
+    assert.ok(fs.existsSync(path.join(tmpDir,'bread-xp.json')));
+
+    initial.users.push({id:'U-2',username:'second',role:'player'});
+    await store.saveState(initial);
+    const reloaded=await store.init(()=>({}));
+    assert.equal(reloaded.users.length,2);
+
+    const user={id:'U-1',username:'tester',role:'player'};
+    const sid=await store.createSession(user,60);
+    assert.equal((await store.getSession(sid)).username,'tester');
+
+    await store.deleteSession(sid);
+    assert.equal(await store.getSession(sid),null);
+
+    const expiredSid=await store.createSession(user,-1);
+    assert.equal(await store.getSession(expiredSid),null);
+
+    assert.equal(resolveSslConfig({databaseUrl:'postgres://localhost/db',pgSslMode:'disable'}),false);
+    assert.deepEqual(resolveSslConfig({databaseUrl:'postgres://host.render.com/db',nodeEnv:'production'}),{rejectUnauthorized:false});
+
+    const health=await request('/api/health');
+    assert.equal(health.status,200);
+    assert.equal(health.data.storageMode,'json');
+  }finally{
+    fs.rmSync(tmpDir,{recursive:true,force:true});
+  }
 });

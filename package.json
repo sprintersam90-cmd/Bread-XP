@@ -1,0 +1,9 @@
+{
+  "name": "bread-xp",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Bread XP integrated local prototype for Breadwinner Empire",
+  "main": "server.js",
+  "scripts": {"start": "node server.js", "dev": "node server.js", "test": "node --test"},
+  "engines": {"node": ">=20"}
+}

@@ -1,0 +1,92 @@
+'use strict';
+const { test, before, after } = require('node:test');
+const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
+const net = require('node:net');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+let child, base, dataDir;
+const cookies = new Map();
+async function freePort(){
+  return await new Promise((resolve,reject)=>{
+    const s=net.createServer(); s.once('error',reject); s.listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>resolve(p));});
+  });
+}
+async function request(route,{method='GET',body,cookie}={}){
+  const res=await fetch(base+route,{method,headers:{...(body?{'content-type':'application/json'}:{}),...(cookie?{cookie}: {})},body:body?JSON.stringify(body):undefined});
+  const data=await res.json().catch(()=>({}));
+  const setCookie=res.headers.get('set-cookie');
+  return {status:res.status,data,setCookie};
+}
+async function login(username,password){
+  const r=await request('/api/login',{method:'POST',body:{username,password}});
+  assert.equal(r.status,200,`login failed for ${username}: ${JSON.stringify(r.data)}`);
+  const cookie=r.setCookie.split(';')[0]; cookies.set(username,cookie); return cookie;
+}
+before(async()=>{
+  const port=await freePort(); base=`http://127.0.0.1:${port}`;
+  dataDir=fs.mkdtempSync(path.join(os.tmpdir(),'bread-xp-test-'));
+  child=spawn(process.execPath,['server.js'],{cwd:__dirname,env:{...process.env,PORT:String(port),BREAD_XP_DATA_DIR:dataDir},stdio:'ignore'});
+  let ready=false;
+  for(let i=0;i<60;i++){
+    try{const r=await fetch(base+'/api/health');if(r.ok){ready=true;break;}}catch{}
+    await new Promise(r=>setTimeout(r,100));
+  }
+  assert.ok(ready,'Bread XP server did not start');
+});
+after(()=>{if(child)child.kill('SIGTERM');if(dataDir)fs.rmSync(dataDir,{recursive:true,force:true});});
+
+test('public arena and static app are served',async()=>{
+  const home=await fetch(base+'/'); assert.equal(home.status,200); assert.match(await home.text(),/Bread XP/);
+  const pub=await request('/api/public'); assert.equal(pub.status,200); assert.ok(pub.data.season); assert.ok(pub.data.players>=4);
+});
+
+test('role permissions protect referral decisions',async()=>{
+  const player=await login('shadowx','Player2027!');
+  const r=await request('/api/referrals/R-1003/decision',{method:'POST',body:{decision:'approve'},cookie:player});
+  assert.equal(r.status,403);
+});
+
+test('verified new referral awards exactly 100 XP and GH₵1 once',async()=>{
+  const distributor=await login('distributor','Bread2027!');
+  const verification=await login('verify','Verify2027!');
+  const before=(await request('/api/state',{cookie:await login('shadowx','Player2027!')})).data.player;
+  const submitted=await request('/api/referrals',{method:'POST',cookie:distributor,body:{customerName:'Test Customer',customerPhone:'0209998001',ambassadorId:'BP-0001',purchaseLoaves:4,purchaseAmount:60,purchaseAt:new Date().toISOString(),campus:'Cape Coast Technical University',evidence:'Test till record'}});
+  assert.equal(submitted.status,201,JSON.stringify(submitted.data));
+  const id=submitted.data.referral.id;
+  const approved=await request(`/api/referrals/${id}/decision`,{method:'POST',cookie:verification,body:{decision:'approve',note:'Automated test'}});
+  assert.equal(approved.status,200,JSON.stringify(approved.data));
+  const afterState=(await request('/api/state',{cookie:await login('shadowx','Player2027!')})).data.player;
+  assert.equal(afterState.lifetimeXP,before.lifetimeXP+100);
+  assert.equal(afterState.verifiedReferrals,before.verifiedReferrals+1);
+  assert.equal(afterState.commissionEarned,before.commissionEarned+1);
+  const duplicateApproval=await request(`/api/referrals/${id}/decision`,{method:'POST',cookie:verification,body:{decision:'approve'}});
+  assert.equal(duplicateApproval.status,409);
+});
+
+test('duplicate customer claims are held for Founder resolution',async()=>{
+  const distributor=await login('distributor','Bread2027!');
+  const first=await request('/api/referrals',{method:'POST',cookie:distributor,body:{customerName:'Dispute Customer',customerPhone:'0209998002',ambassadorId:'BP-0001',purchaseLoaves:1,purchaseAmount:15,purchaseAt:new Date().toISOString(),evidence:'First test till record'}});
+  assert.equal(first.status,201);
+  const second=await request('/api/referrals',{method:'POST',cookie:distributor,body:{customerName:'Dispute Customer',customerPhone:'0209998002',ambassadorId:'BP-0002',purchaseLoaves:1,purchaseAmount:15,purchaseAt:new Date().toISOString(),evidence:'Second test till record'}});
+  assert.equal(second.status,201); assert.equal(second.data.disputed,true);
+  assert.equal(second.data.referral.status,'disputed');
+  const founder=await login('founder','Rise2027!');
+  const state=await request('/api/state',{cookie:founder});
+  const claims=state.data.referrals.filter(x=>x.disputeId===second.data.referral.disputeId);
+  assert.equal(claims.length,2);
+  const resolution=await request(`/api/referrals/${second.data.referral.disputeId}/resolve-dispute`,{method:'POST',cookie:founder,body:{winnerReferralId:first.data.referral.id,note:'Test resolution'}});
+  assert.equal(resolution.status,200,JSON.stringify(resolution.data));
+});
+
+test('Founder pause blocks new referral submissions',async()=>{
+  const founder=await login('founder','Rise2027!');
+  const distributor=await login('distributor','Bread2027!');
+  const pause=await request('/api/founder/pause',{method:'POST',cookie:founder,body:{paused:true}});
+  assert.equal(pause.status,200,JSON.stringify(pause.data));
+  const blocked=await request('/api/referrals',{method:'POST',cookie:distributor,body:{customerName:'Paused Customer',customerPhone:'0209998003',ambassadorId:'BP-0001',purchaseLoaves:1,purchaseAmount:15,purchaseAt:new Date().toISOString()}});
+  assert.equal(blocked.status,423);
+  await request('/api/founder/pause',{method:'POST',cookie:founder,body:{paused:false}});
+});

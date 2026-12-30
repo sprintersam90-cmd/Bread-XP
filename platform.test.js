@@ -318,3 +318,13 @@ test('.env.example and render.yaml exist and contain no real secrets',()=>{
   assert.match(renderYaml,/healthCheckPath:\s*\/api\/health/);
   assert.doesNotMatch(renderYaml,/Rise2027!|Verify2027!|Support2027!|Finance2027!|Bread2027!|Player2027!/);
 });
+
+test('public/app.js aligns vault tier, finance batch action, founder permanent ban, profile select, and boot session check',()=>{
+  const appJs=fs.readFileSync(path.join(__dirname,'public','app.js'),'utf8');
+  assert.match(appJs,/function vault\(\)\{[\s\S]*p\.lifetimeXP>=/);
+  assert.match(appJs,/\['finance_admin','founder'\]\.includes\(role\)&&b\.status==='approved_for_processing'/);
+  assert.match(appJs,/canPermanent=ps\.dataset\.status==='suspended'&&state\.user\.role==='founder'/);
+  assert.match(appJs,/permanent:Boolean\(ev\.target\.permanent\?\.checked\)/);
+  assert.match(appJs,/selectField\('Preferred payment method','paymentMethod',\[[^\]]+\],p\.paymentMethod\)/);
+  assert.match(appJs,/bread_csrf=/);
+});

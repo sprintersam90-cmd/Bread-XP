@@ -19,7 +19,8 @@ async function request(route,{method='GET',body,cookie,headers={}}={}){
   const res=await fetch(base+route,{method,headers:{...(body?{'content-type':'application/json'}:{}),...(cookie?{cookie}: {}),...headers},body:body?JSON.stringify(body):undefined});
   const data=await res.json().catch(()=>({}));
   const setCookie=res.headers.get('set-cookie');
-  return {status:res.status,data,setCookie};
+  const setCookies=typeof res.headers.getSetCookie==='function'?res.headers.getSetCookie():[setCookie].filter(Boolean);
+  return {status:res.status,data,setCookie,setCookies,headers:res.headers};
 }
 async function login(username,password){
   const r=await request('/api/login',{method:'POST',body:{username,password}});
@@ -206,4 +207,77 @@ test('duplicate Idempotency-Key on POST /api/finance/batch does not create a sec
   assert.equal(second.data.batch.id,first.data.batch.id);
   const afterCount=(await request('/api/state',{cookie:finance})).data.paymentBatches.length;
   assert.equal(afterCount,beforeCount+1);
+});
+
+test('security headers and Secure cookie flags under x-forwarded-proto https',async()=>{
+  const home=await fetch(base+'/');
+  assert.equal(home.headers.get('x-content-type-options'),'nosniff');
+  assert.equal(home.headers.get('x-frame-options'),'DENY');
+  assert.equal(home.headers.get('referrer-policy'),'same-origin');
+
+  const r=await request('/api/login',{method:'POST',headers:{'x-forwarded-proto':'https'},body:{username:'founder',password:'Rise2027!'}});
+  assert.equal(r.status,200);
+  assert.equal(r.headers.get('x-content-type-options'),'nosniff');
+  assert.equal(r.headers.get('x-frame-options'),'DENY');
+  assert.equal(r.headers.get('referrer-policy'),'same-origin');
+  const sidCookie=r.setCookies.find(c=>c.startsWith('bread_sid='));
+  const csrfCookie=r.setCookies.find(c=>c.startsWith('bread_csrf='));
+  assert.ok(sidCookie&&sidCookie.includes('; Secure'));
+  assert.ok(csrfCookie&&csrfCookie.includes('; Secure'));
+});
+
+test('CSRF origin check blocks cross-origin POST with 403',async()=>{
+  const founder=await login('founder','Rise2027!');
+  const blocked=await request('/api/founder/pause',{method:'POST',cookie:founder,headers:{Origin:'https://evil.example.com'},body:{paused:true}});
+  assert.equal(blocked.status,403);
+});
+
+test('auth rate limiter returns 429 and Retry-After after exceeding AUTH_RATE_LIMIT_MAX',async()=>{
+  const port=await freePort();
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'bread-xp-rl-'));
+  const proc=spawn(process.execPath,['server.js'],{cwd:__dirname,env:{...process.env,PORT:String(port),BREAD_XP_DATA_DIR:dir,AUTH_RATE_LIMIT_MAX:'2',AUTH_RATE_LIMIT_WINDOW_MS:'60000'},stdio:'ignore'});
+  try{
+    let ok=false;
+    for(let i=0;i<60;i++){try{const r=await fetch(`http://127.0.0.1:${port}/api/health`);if(r.ok){ok=true;break;}}catch{}await new Promise(r=>setTimeout(r,100));}
+    assert.ok(ok);
+    const attempt=()=>fetch(`http://127.0.0.1:${port}/api/login`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username:'founder',password:'wrong'})});
+    assert.equal((await attempt()).status,401);
+    assert.equal((await attempt()).status,401);
+    const limited=await attempt();
+    assert.equal(limited.status,429);
+    assert.ok(Number(limited.headers.get('retry-after'))>=1);
+    const body=await limited.json();
+    assert.match(body.error,/Too many attempts/);
+  }finally{
+    proc.kill('SIGTERM');
+    fs.rmSync(dir,{recursive:true,force:true});
+  }
+});
+
+test('production seed requires SEED_*_PASSWORD env vars and succeeds when all are provided',async()=>{
+  const port1=await freePort();
+  const dir1=fs.mkdtempSync(path.join(os.tmpdir(),'bread-xp-prod-fail-'));
+  const failProc=spawn(process.execPath,['server.js'],{cwd:__dirname,env:{...process.env,NODE_ENV:'production',PORT:String(port1),BREAD_XP_DATA_DIR:dir1},stdio:['ignore','ignore','pipe']});
+  let stderr='';
+  failProc.stderr.on('data',d=>{stderr+=d.toString();});
+  const exitCode=await new Promise(resolve=>failProc.once('exit',resolve));
+  fs.rmSync(dir1,{recursive:true,force:true});
+  assert.notEqual(exitCode,0);
+  assert.match(stderr,/SEED_FOUNDER_PASSWORD/);
+
+  const port2=await freePort();
+  const dir2=fs.mkdtempSync(path.join(os.tmpdir(),'bread-xp-prod-ok-'));
+  const okProc=spawn(process.execPath,['server.js'],{cwd:__dirname,env:{...process.env,NODE_ENV:'production',PORT:String(port2),BREAD_XP_DATA_DIR:dir2,SEED_FOUNDER_PASSWORD:'ProdFounder2027!',SEED_VERIFY_PASSWORD:'ProdVerify2027!',SEED_SUPPORT_PASSWORD:'ProdSupport2027!',SEED_FINANCE_PASSWORD:'ProdFinance2027!',SEED_DISTRIBUTOR_PASSWORD:'ProdDist2027!',SEED_PLAYER_PASSWORD:'ProdPlayer2027!'},stdio:'ignore'});
+  try{
+    let ok=false;
+    for(let i=0;i<60;i++){try{const r=await fetch(`http://127.0.0.1:${port2}/api/health`);if(r.ok){ok=true;break;}}catch{}await new Promise(r=>setTimeout(r,100));}
+    assert.ok(ok);
+    const loginRes=await fetch(`http://127.0.0.1:${port2}/api/login`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username:'founder',password:'ProdFounder2027!'})});
+    assert.equal(loginRes.status,200);
+    const sidCookie=loginRes.headers.getSetCookie().find(c=>c.startsWith('bread_sid='));
+    assert.ok(sidCookie&&sidCookie.includes('; Secure'));
+  }finally{
+    okProc.kill('SIGTERM');
+    fs.rmSync(dir2,{recursive:true,force:true});
+  }
 });

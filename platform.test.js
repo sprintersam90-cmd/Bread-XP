@@ -7,6 +7,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { createStore, resolveSslConfig } = require('./db');
+const { integrationStatus, sendPhoneOtp, sendNotificationMessage, initiateMobileMoneyPayout, verifyMobileMoneyCallback } = require('./integrations');
 
 let child, base, dataDir;
 const cookies = new Map();
@@ -280,4 +281,40 @@ test('production seed requires SEED_*_PASSWORD env vars and succeeds when all ar
     okProc.kill('SIGTERM');
     fs.rmSync(dir2,{recursive:true,force:true});
   }
+});
+
+test('integrations.js stubs return disabled stub responses and /api/health reports integrations',async()=>{
+  assert.deepEqual(integrationStatus(),{otp:false,messaging:false,mobileMoney:false});
+  const otp=await sendPhoneOtp({phone:'0240000001',code:'123456'});
+  assert.equal(otp.configured,false);
+  assert.equal(otp.mode,'stub');
+  const msg=await sendNotificationMessage({channel:'whatsapp',to:'0240000001',message:'Hello'});
+  assert.equal(msg.configured,false);
+  assert.equal(msg.mode,'stub');
+  const payout=await initiateMobileMoneyPayout({reference:'PAY-1',phone:'0240000001',amountGhs:10});
+  assert.equal(payout.configured,false);
+  assert.equal(payout.mode,'stub');
+  const cb=verifyMobileMoneyCallback({rawBody:'{}',signature:'sig'});
+  assert.equal(cb.configured,false);
+  assert.equal(cb.mode,'stub');
+  assert.equal(cb.verified,false);
+
+  const health=await request('/api/health');
+  assert.equal(health.status,200);
+  assert.deepEqual(health.data.integrations,{otp:false,messaging:false,mobileMoney:false});
+});
+
+test('.env.example and render.yaml exist and contain no real secrets',()=>{
+  const envExample=fs.readFileSync(path.join(__dirname,'.env.example'),'utf8');
+  assert.match(envExample,/DATABASE_URL=postgresql:\/\/USER:PASSWORD@HOST:5432\/bread_xp/);
+  assert.match(envExample,/SEED_FOUNDER_PASSWORD=CHANGE_ME/);
+  assert.doesNotMatch(envExample,/Rise2027!|Verify2027!|Support2027!|Finance2027!|Bread2027!|Player2027!/);
+
+  const renderYaml=fs.readFileSync(path.join(__dirname,'render.yaml'),'utf8');
+  assert.match(renderYaml,/name:\s*bread-xp/);
+  assert.match(renderYaml,/name:\s*bread-xp-db/);
+  assert.match(renderYaml,/buildCommand:\s*npm ci/);
+  assert.match(renderYaml,/startCommand:\s*npm start/);
+  assert.match(renderYaml,/healthCheckPath:\s*\/api\/health/);
+  assert.doesNotMatch(renderYaml,/Rise2027!|Verify2027!|Support2027!|Finance2027!|Bread2027!|Player2027!/);
 });

@@ -30,12 +30,32 @@ function validateIdempotencyKey(key) {
   return trimmed;
 }
 
+function assertStagingDbSafe({ databaseUrl = '', deployEnv = '' } = {}) {
+  if (String(deployEnv || '').toLowerCase() !== 'staging' || !databaseUrl) return;
+  let parsed;
+  try {
+    parsed = new URL(databaseUrl);
+  } catch {
+    throw new Error('Invalid DATABASE_URL while DEPLOY_ENV=staging.');
+  }
+  const host = (parsed.hostname || '').toLowerCase();
+  const dbName = (parsed.pathname || '').replace(/^\/+/, '').toLowerCase();
+  if (/(prod|staging-live)/.test(host) || /(prod|staging-live)/.test(dbName)) {
+    throw new Error(
+      `Staging guard blocked DATABASE_URL (host="${host}", db="${dbName}"): DEPLOY_ENV=staging cannot connect to a "prod" or "staging-live" database.`
+    );
+  }
+}
+
 function createStore(options = {}) {
   const databaseUrl = options.databaseUrl ?? process.env.DATABASE_URL ?? '';
+  const deployEnv = options.deployEnv ?? process.env.DEPLOY_ENV ?? '';
   const pgSslMode = options.pgSslMode ?? process.env.PGSSLMODE ?? '';
   const nodeEnv = options.nodeEnv ?? process.env.NODE_ENV ?? '';
   const dataDir = options.dataDir ?? process.env.BREAD_XP_DATA_DIR ?? path.join(__dirname, 'data');
   const dbFile = path.join(dataDir, 'bread-xp.json');
+
+  assertStagingDbSafe({ databaseUrl, deployEnv });
 
   let currentState = null;
 
@@ -294,4 +314,4 @@ function createStore(options = {}) {
   return store;
 }
 
-module.exports = { createStore, resolveSslConfig, validateIdempotencyKey };
+module.exports = { createStore, resolveSslConfig, validateIdempotencyKey, assertStagingDbSafe };

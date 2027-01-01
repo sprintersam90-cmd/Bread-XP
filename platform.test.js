@@ -6,7 +6,7 @@ const net = require('node:net');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { createStore, resolveSslConfig } = require('./db');
+const { createStore, resolveSslConfig, assertStagingDbSafe } = require('./db');
 const { integrationStatus, sendPhoneOtp, sendNotificationMessage, initiateMobileMoneyPayout, verifyMobileMoneyCallback } = require('./integrations');
 
 let child, base, dataDir;
@@ -327,4 +327,38 @@ test('public/app.js aligns vault tier, finance batch action, founder permanent b
   assert.match(appJs,/permanent:Boolean\(ev\.target\.permanent\?\.checked\)/);
   assert.match(appJs,/selectField\('Preferred payment method','paymentMethod',\[[^\]]+\],p\.paymentMethod\)/);
   assert.match(appJs,/bread_csrf=/);
+});
+
+test('staging DB guard blocks prod and staging-live DATABASE_URLs when DEPLOY_ENV=staging',()=>{
+  assert.throws(
+    ()=>assertStagingDbSafe({databaseUrl:'postgres://user:pass@dpg-prod-host.render.com:5432/bread_xp',deployEnv:'staging'}),
+    /Staging guard blocked/
+  );
+  assert.throws(
+    ()=>assertStagingDbSafe({databaseUrl:'postgres://user:pass@host.render.com:5432/bread_xp_prod',deployEnv:'staging'}),
+    /Staging guard blocked/
+  );
+  assert.throws(
+    ()=>assertStagingDbSafe({databaseUrl:'postgres://user:pass@bread-xp-staging-live.render.com:5432/bread_xp',deployEnv:'staging'}),
+    /Staging guard blocked/
+  );
+  assert.doesNotThrow(
+    ()=>assertStagingDbSafe({databaseUrl:'postgres://user:pass@bread-xp-staging.render.com:5432/bread_xp_staging',deployEnv:'staging'})
+  );
+  assert.doesNotThrow(
+    ()=>assertStagingDbSafe({databaseUrl:'postgres://user:pass@dpg-prod-host.render.com:5432/bread_xp',deployEnv:'production'})
+  );
+});
+
+test('scripts/verify-postgres.js refuses to run when DATABASE_URL is unset',async()=>{
+  const proc=spawn(process.execPath,[path.join(__dirname,'scripts','verify-postgres.js')],{
+    cwd:__dirname,
+    env:{...process.env,DATABASE_URL:''},
+    stdio:['ignore','ignore','pipe']
+  });
+  let stderr='';
+  proc.stderr.on('data',d=>{stderr+=d.toString();});
+  const code=await new Promise(resolve=>proc.once('exit',resolve));
+  assert.notEqual(code,0);
+  assert.match(stderr,/DATABASE_URL is required/);
 });

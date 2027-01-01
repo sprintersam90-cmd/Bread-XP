@@ -1,7 +1,7 @@
--- Bread XP production PostgreSQL schema (reference baseline)
--- Apply only to a new database after review. This is not connected to the local JSON prototype.
+-- Bread XP production PostgreSQL schema
+-- Idempotent: safe to run on startup against a new or existing database.
 
-CREATE TABLE accounts (
+CREATE TABLE IF NOT EXISTS accounts (
   id TEXT PRIMARY KEY,
   username TEXT NOT NULL UNIQUE,
   password_hash TEXT NOT NULL,
@@ -12,7 +12,25 @@ CREATE TABLE accounts (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
-CREATE TABLE players (
+CREATE TABLE IF NOT EXISTS sessions (
+  sid TEXT PRIMARY KEY,
+  account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  user_payload JSONB NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  expires_at TIMESTAMPTZ NOT NULL,
+  revoked_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS sessions_account_idx ON sessions(account_id);
+CREATE INDEX IF NOT EXISTS sessions_expires_idx ON sessions(expires_at);
+
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+  key TEXT PRIMARY KEY,
+  scope TEXT NOT NULL,
+  response_json JSONB,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS players (
   id TEXT PRIMARY KEY,
   account_id TEXT NOT NULL UNIQUE REFERENCES accounts(id),
   first_name TEXT NOT NULL,
@@ -26,13 +44,15 @@ CREATE TABLE players (
   status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','suspended','permanently_banned')),
   preferred_payment_method TEXT NOT NULL CHECK (preferred_payment_method IN ('MTN MoMo','Telecel Cash','AT Money','Bank transfer')),
   payment_details_ciphertext BYTEA,
+  commission_debt NUMERIC(12,2) NOT NULL DEFAULT 0 CHECK (commission_debt >= 0),
   show_first_name BOOLEAN NOT NULL DEFAULT TRUE,
   notification_preferences JSONB NOT NULL DEFAULT '{"inApp":true,"whatsapp":false,"email":false}'::jsonb,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE players ADD COLUMN IF NOT EXISTS commission_debt NUMERIC(12,2) NOT NULL DEFAULT 0;
 
-CREATE TABLE seasons (
+CREATE TABLE IF NOT EXISTS seasons (
   id TEXT PRIMARY KEY,
   season_number INTEGER NOT NULL UNIQUE CHECK (season_number > 0),
   name TEXT NOT NULL,
@@ -44,9 +64,9 @@ CREATE TABLE seasons (
   created_by TEXT NOT NULL REFERENCES accounts(id),
   CHECK (ends_at > starts_at)
 );
-CREATE UNIQUE INDEX one_active_bread_xp_season ON seasons ((status)) WHERE status = 'active';
+CREATE UNIQUE INDEX IF NOT EXISTS one_active_bread_xp_season ON seasons ((status)) WHERE status = 'active';
 
-CREATE TABLE player_season_stats (
+CREATE TABLE IF NOT EXISTS player_season_stats (
   season_id TEXT NOT NULL REFERENCES seasons(id),
   player_id TEXT NOT NULL REFERENCES players(id),
   seasonal_xp INTEGER NOT NULL DEFAULT 0 CHECK (seasonal_xp >= 0),
@@ -55,7 +75,7 @@ CREATE TABLE player_season_stats (
   PRIMARY KEY (season_id, player_id)
 );
 
-CREATE TABLE referral_submissions (
+CREATE TABLE IF NOT EXISTS referral_submissions (
   id TEXT PRIMARY KEY,
   customer_name TEXT NOT NULL,
   customer_phone_ciphertext BYTEA NOT NULL,
@@ -80,43 +100,43 @@ CREATE TABLE referral_submissions (
   resolved_at TIMESTAMPTZ,
   resolved_by TEXT REFERENCES accounts(id)
 );
-CREATE INDEX referral_customer_lookup_idx ON referral_submissions(customer_phone_lookup_hash);
-CREATE INDEX referral_ambassador_status_idx ON referral_submissions(ambassador_player_id, status);
-CREATE INDEX referral_pending_submitted_idx ON referral_submissions(submitted_at) WHERE status = 'pending';
-CREATE UNIQUE INDEX one_verified_referral_per_customer ON referral_submissions(customer_phone_lookup_hash) WHERE status = 'verified';
+CREATE INDEX IF NOT EXISTS referral_customer_lookup_idx ON referral_submissions(customer_phone_lookup_hash);
+CREATE INDEX IF NOT EXISTS referral_ambassador_status_idx ON referral_submissions(ambassador_player_id, status);
+CREATE INDEX IF NOT EXISTS referral_pending_submitted_idx ON referral_submissions(submitted_at) WHERE status = 'pending';
+CREATE UNIQUE INDEX IF NOT EXISTS one_verified_referral_per_customer ON referral_submissions(customer_phone_lookup_hash) WHERE status = 'verified';
 
-CREATE TABLE xp_transactions (
+CREATE TABLE IF NOT EXISTS xp_transactions (
   id TEXT PRIMARY KEY,
   player_id TEXT NOT NULL REFERENCES players(id),
   season_id TEXT REFERENCES seasons(id),
   referral_id TEXT REFERENCES referral_submissions(id),
   amount INTEGER NOT NULL,
-  transaction_type TEXT NOT NULL CHECK (transaction_type IN ('referral_verified','dispute_reversal','founder_adjustment')),
+  transaction_type TEXT NOT NULL CHECK (transaction_type IN ('referral_verified','referral_verified_after_dispute','dispute_reversal','founder_adjustment')),
   idempotency_key TEXT NOT NULL UNIQUE,
   reached_total_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   actor_account_id TEXT REFERENCES accounts(id),
   note TEXT
 );
-CREATE INDEX xp_player_time_idx ON xp_transactions(player_id, reached_total_at);
+CREATE INDEX IF NOT EXISTS xp_player_time_idx ON xp_transactions(player_id, reached_total_at);
 
-CREATE TABLE commission_transactions (
+CREATE TABLE IF NOT EXISTS commission_transactions (
   id TEXT PRIMARY KEY,
   player_id TEXT NOT NULL REFERENCES players(id),
   referral_id TEXT REFERENCES referral_submissions(id),
   payment_batch_id TEXT,
   amount NUMERIC(12,2) NOT NULL,
-  transaction_type TEXT NOT NULL CHECK (transaction_type IN ('earned','paid','reversal','adjustment')),
+  transaction_type TEXT NOT NULL CHECK (transaction_type IN ('earned','paid','reversal','dispute_reversal','adjustment')),
   status TEXT NOT NULL CHECK (status IN ('outstanding','held','approved','processed','failed','reconciled')),
   idempotency_key TEXT NOT NULL UNIQUE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   actor_account_id TEXT REFERENCES accounts(id),
   note TEXT
 );
-CREATE INDEX commission_player_status_idx ON commission_transactions(player_id, status);
+CREATE INDEX IF NOT EXISTS commission_player_status_idx ON commission_transactions(player_id, status);
 
-CREATE TABLE payment_batches (
+CREATE TABLE IF NOT EXISTS payment_batches (
   id TEXT PRIMARY KEY,
-  status TEXT NOT NULL CHECK (status IN ('awaiting_founder_approval','approved_for_processing','processing','processed','partially_held','failed')),
+  status TEXT NOT NULL CHECK (status IN ('awaiting_founder_approval','approved_for_processing','processing','processed','processed_demo','partially_held','failed')),
   total_amount NUMERIC(14,2) NOT NULL CHECK (total_amount >= 0),
   paid_amount NUMERIC(14,2) NOT NULL DEFAULT 0 CHECK (paid_amount >= 0),
   held_amount NUMERIC(14,2) NOT NULL DEFAULT 0 CHECK (held_amount >= 0),
@@ -127,22 +147,32 @@ CREATE TABLE payment_batches (
   processed_at TIMESTAMPTZ,
   evidence_reference TEXT
 );
-ALTER TABLE commission_transactions ADD CONSTRAINT commission_payment_batch_fk FOREIGN KEY (payment_batch_id) REFERENCES payment_batches(id);
 
-CREATE TABLE payment_batch_items (
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint WHERE conname = 'commission_payment_batch_fk'
+  ) THEN
+    ALTER TABLE commission_transactions
+      ADD CONSTRAINT commission_payment_batch_fk
+      FOREIGN KEY (payment_batch_id) REFERENCES payment_batches(id);
+  END IF;
+END $$;
+
+CREATE TABLE IF NOT EXISTS payment_batch_items (
   id TEXT PRIMARY KEY,
   batch_id TEXT NOT NULL REFERENCES payment_batches(id),
   player_id TEXT NOT NULL REFERENCES players(id),
   amount NUMERIC(12,2) NOT NULL CHECK (amount > 0),
   payment_method TEXT NOT NULL,
   payment_details_ciphertext BYTEA NOT NULL,
-  status TEXT NOT NULL CHECK (status IN ('pending','processed','held','failed')),
+  status TEXT NOT NULL CHECK (status IN ('pending','processed','processed_demo','held','failed')),
   provider_reference TEXT,
   failure_reason TEXT,
   UNIQUE(batch_id, player_id)
 );
 
-CREATE TABLE prize_contributions (
+CREATE TABLE IF NOT EXISTS prize_contributions (
   id TEXT PRIMARY KEY,
   gross_profit NUMERIC(14,2) NOT NULL CHECK (gross_profit >= 0),
   referral_commissions NUMERIC(14,2) NOT NULL CHECK (referral_commissions >= 0),
@@ -155,7 +185,7 @@ CREATE TABLE prize_contributions (
   source_reference TEXT
 );
 
-CREATE TABLE championship_awards (
+CREATE TABLE IF NOT EXISTS championship_awards (
   id TEXT PRIMARY KEY,
   season_id TEXT NOT NULL REFERENCES seasons(id),
   player_id TEXT NOT NULL REFERENCES players(id),
@@ -173,7 +203,7 @@ CREATE TABLE championship_awards (
   UNIQUE(season_id, category)
 );
 
-CREATE TABLE achievements (
+CREATE TABLE IF NOT EXISTS achievements (
   id TEXT PRIMARY KEY,
   player_id TEXT NOT NULL REFERENCES players(id),
   achievement_code TEXT NOT NULL CHECK (achievement_code IN ('FIRST_BLOOD','ON_FIRE','CAMPUS_LEGEND','CHAMPION')),
@@ -182,7 +212,7 @@ CREATE TABLE achievements (
   UNIQUE(player_id, achievement_code, season_id)
 );
 
-CREATE TABLE notifications (
+CREATE TABLE IF NOT EXISTS notifications (
   id TEXT PRIMARY KEY,
   player_id TEXT NOT NULL REFERENCES players(id),
   channel TEXT NOT NULL CHECK (channel IN ('in_app','whatsapp','email')),
@@ -195,7 +225,7 @@ CREATE TABLE notifications (
   read_at TIMESTAMPTZ
 );
 
-CREATE TABLE suspensions (
+CREATE TABLE IF NOT EXISTS suspensions (
   id TEXT PRIMARY KEY,
   player_id TEXT NOT NULL REFERENCES players(id),
   reason TEXT NOT NULL,
@@ -206,9 +236,10 @@ CREATE TABLE suspensions (
   lifted_at TIMESTAMPTZ,
   lifted_by TEXT REFERENCES accounts(id)
 );
-CREATE TABLE suspension_appeals (
+
+CREATE TABLE IF NOT EXISTS suspension_appeals (
   id TEXT PRIMARY KEY,
-  suspension_id TEXT NOT NULL REFERENCES suspensions(id),
+  suspension_id TEXT REFERENCES suspensions(id),
   player_id TEXT NOT NULL REFERENCES players(id),
   statement TEXT NOT NULL,
   status TEXT NOT NULL CHECK (status IN ('pending','uphold','reinstate')),
@@ -218,21 +249,22 @@ CREATE TABLE suspension_appeals (
   decision_note TEXT
 );
 
-CREATE TABLE system_settings (
+CREATE TABLE IF NOT EXISTS system_settings (
   setting_key TEXT PRIMARY KEY,
   setting_value JSONB NOT NULL,
   effective_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   changed_by TEXT NOT NULL REFERENCES accounts(id)
 );
-CREATE TABLE audit_logs (
+
+CREATE TABLE IF NOT EXISTS audit_logs (
   id TEXT PRIMARY KEY,
   actor_account_id TEXT REFERENCES accounts(id),
   actor_role TEXT NOT NULL,
   action TEXT NOT NULL,
-  target_type TEXT NOT NULL,
+  target_type TEXT NOT NULL DEFAULT 'programme',
   target_id TEXT NOT NULL,
   details JSONB NOT NULL DEFAULT '{}'::jsonb,
   occurred_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE INDEX audit_target_time_idx ON audit_logs(target_type, target_id, occurred_at DESC);
-CREATE INDEX audit_actor_time_idx ON audit_logs(actor_account_id, occurred_at DESC);
+CREATE INDEX IF NOT EXISTS audit_target_time_idx ON audit_logs(target_type, target_id, occurred_at DESC);
+CREATE INDEX IF NOT EXISTS audit_actor_time_idx ON audit_logs(actor_account_id, occurred_at DESC);

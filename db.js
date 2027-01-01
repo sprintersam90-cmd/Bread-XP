@@ -169,25 +169,51 @@ function createStore(options = {}) {
     return store;
   }
 
-  const { Pool } = require('pg');
-  const pool = new Pool({
+  const pool = options.pool || new (require('pg').Pool)({
     connectionString: databaseUrl,
     ssl: resolveSslConfig({ databaseUrl, pgSslMode, nodeEnv })
   });
 
   async function syncAccounts(client, users = []) {
     for (const u of users) {
-      await client.query(
+      const existing = await client.query(
+        `SELECT id, username, password_hash, role, display_name
+         FROM accounts
+         WHERE id = $1 OR LOWER(username) = LOWER($2)
+         LIMIT 1`,
+        [u.id, u.username]
+      );
+      if (existing.rows.length > 0) {
+        const row = existing.rows[0];
+        u.id = row.id;
+        if (row.password_hash) u.passwordHash = row.password_hash;
+        if (row.role) u.role = row.role;
+        if (row.display_name) u.displayName = row.display_name;
+        continue;
+      }
+      const inserted = await client.query(
         `INSERT INTO accounts (id, username, password_hash, role, display_name)
          VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT (id) DO UPDATE SET
-           username = EXCLUDED.username,
-           password_hash = EXCLUDED.password_hash,
-           role = EXCLUDED.role,
-           display_name = EXCLUDED.display_name,
-           updated_at = now()`,
+         ON CONFLICT DO NOTHING
+         RETURNING id`,
         [u.id, u.username, u.passwordHash, u.role, u.displayName || u.username]
       );
+      if (inserted.rows.length === 0) {
+        const retry = await client.query(
+          `SELECT id, password_hash, role, display_name
+           FROM accounts
+           WHERE id = $1 OR LOWER(username) = LOWER($2)
+           LIMIT 1`,
+          [u.id, u.username]
+        );
+        if (retry.rows.length > 0) {
+          const row = retry.rows[0];
+          u.id = row.id;
+          if (row.password_hash) u.passwordHash = row.password_hash;
+          if (row.role) u.role = row.role;
+          if (row.display_name) u.displayName = row.display_name;
+        }
+      }
     }
   }
 
@@ -210,6 +236,7 @@ function createStore(options = {}) {
   const store = {
     mode: 'postgres',
     pool,
+    syncAccounts,
     getState() {
       return currentState;
     },

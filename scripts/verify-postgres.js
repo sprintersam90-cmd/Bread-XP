@@ -222,7 +222,10 @@ async function main() {
           await store1.pool.query('DELETE FROM idempotency_keys WHERE key = ANY($1)', [createdIdemKeys]);
         }
         if (createdAccountId) {
-          await store1.pool.query('DELETE FROM accounts WHERE id = $1', [createdAccountId]);
+          await store1.pool.query(
+            `DELETE FROM accounts WHERE id = $1 AND username LIKE 'pgverify_%'`,
+            [createdAccountId]
+          );
         }
       } catch (cleanupErr) {
         console.error('Cleanup warning:', cleanupErr.message);

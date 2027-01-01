@@ -362,3 +362,111 @@ test('scripts/verify-postgres.js refuses to run when DATABASE_URL is unset',asyn
   assert.notEqual(code,0);
   assert.match(stderr,/DATABASE_URL is required/);
 });
+
+function createMockPgPool(){
+  const accounts=new Map();
+  const sessions=new Map();
+  const systemSettings=new Map();
+  async function query(sql,params=[]){
+    const s=sql.trim();
+    if(s==='BEGIN'||s==='COMMIT'||s==='ROLLBACK'||s.startsWith('-- Bread XP'))return {rows:[]};
+    if(s.startsWith('SELECT setting_value FROM system_settings')){
+      const val=systemSettings.get('bread_xp_state');
+      return {rows:val?[{setting_value:structuredClone(val)}]:[]};
+    }
+    if(s.startsWith('SELECT id, username, password_hash, role, display_name')&&s.includes('FROM accounts')){
+      const [id,username]=params;
+      const found=[...accounts.values()].find(a=>a.id===id||a.username.toLowerCase()===String(username).toLowerCase());
+      return {rows:found?[{...found}]:[]};
+    }
+    if(s.startsWith('INSERT INTO accounts')){
+      const [id,username,password_hash,role,display_name]=params;
+      const conflictId=accounts.has(id);
+      const conflictUser=[...accounts.values()].some(a=>a.username.toLowerCase()===String(username).toLowerCase());
+      if(s.includes('ON CONFLICT DO NOTHING')){
+        if(conflictId||conflictUser)return {rows:[]};
+      }else{
+        if(conflictUser)throw new Error('duplicate key value violates unique constraint "accounts_username_key"');
+        if(conflictId)throw new Error('duplicate key value violates unique constraint "accounts_pkey"');
+      }
+      accounts.set(id,{id,username,password_hash,role,display_name,is_active:true});
+      return {rows:[{id}]};
+    }
+    if(s.startsWith('INSERT INTO system_settings')){
+      const [jsonStr,changedBy]=params;
+      if(!accounts.has(changedBy))throw new Error('insert or update on table "system_settings" violates foreign key constraint "system_settings_changed_by_fkey"');
+      systemSettings.set('bread_xp_state',JSON.parse(jsonStr));
+      return {rows:[]};
+    }
+    if(s.startsWith('SELECT user_payload FROM sessions')){
+      const [sid]=params;
+      const sess=sessions.get(sid);
+      if(!sess||sess.revoked_at||sess.expires_at<=Date.now())return {rows:[]};
+      return {rows:[{user_payload:sess.user_payload}]};
+    }
+    return {rows:[]};
+  }
+  return {
+    accounts,
+    sessions,
+    systemSettings,
+    query,
+    async connect(){return {query,release(){}};},
+    async end(){}
+  };
+}
+
+test('postgres syncAccounts seeds missing accounts on empty DB and preserves existing accounts/sessions on repeat init',async()=>{
+  const mockPool=createMockPgPool();
+  const dbUrl='postgres://user:pass@bread-xp-staging.render.com:5432/bread_xp_staging';
+
+  // 1. First-time seeding into empty accounts table
+  const store1=createStore({databaseUrl:dbUrl,deployEnv:'staging',pool:mockPool});
+  const s1=await store1.init(()=>({
+    users:[
+      {id:'U-FOUNDER',username:'founder',passwordHash:'seed-hash-1',role:'founder',displayName:'Founder'},
+      {id:'U-VERIFY',username:'verify',passwordHash:'seed-verify-1',role:'verification_admin',displayName:'Verification Admin'}
+    ]
+  }));
+  assert.equal(mockPool.accounts.size,2);
+  assert.equal(s1.users[0].id,'U-FOUNDER');
+
+  // 2. Simulate pre-existing founder with different id, custom password_hash, role, and active session,
+  //    plus empty bread_xp_state (re-running seed with a different SEED_FOUNDER_PASSWORD)
+  mockPool.accounts.clear();
+  mockPool.systemSettings.clear();
+  mockPool.accounts.set('EXISTING-FOUNDER-99',{
+    id:'EXISTING-FOUNDER-99',
+    username:'founder',
+    password_hash:'custom-prod-hash',
+    role:'founder',
+    display_name:'Real Founder',
+    is_active:true
+  });
+  mockPool.sessions.set('active-sid-1',{
+    sid:'active-sid-1',
+    account_id:'EXISTING-FOUNDER-99',
+    user_payload:{id:'EXISTING-FOUNDER-99',username:'founder',role:'founder'},
+    expires_at:Date.now()+60000,
+    revoked_at:null
+  });
+
+  const store2=createStore({databaseUrl:dbUrl,deployEnv:'staging',pool:mockPool});
+  const s2=await store2.init(()=>({
+    users:[
+      {id:'U-FOUNDER',username:'founder',passwordHash:'new-seed-password-hash',role:'founder',displayName:'Seeded Founder'},
+      {id:'U-VERIFY',username:'verify',passwordHash:'seed-verify-2',role:'verification_admin',displayName:'Verification Admin'}
+    ]
+  }));
+
+  // Founder row and session preserved untouched; state aligned to EXISTING-FOUNDER-99; only missing 'verify' inserted
+  assert.equal(mockPool.accounts.size,2);
+  const founderRow=mockPool.accounts.get('EXISTING-FOUNDER-99');
+  assert.ok(founderRow);
+  assert.equal(founderRow.password_hash,'custom-prod-hash');
+  assert.equal(founderRow.display_name,'Real Founder');
+  assert.equal(s2.users[0].id,'EXISTING-FOUNDER-99');
+  assert.equal(s2.users[0].passwordHash,'custom-prod-hash');
+  assert.ok(mockPool.accounts.has('U-VERIFY'));
+  assert.equal((await store2.getSession('active-sid-1')).id,'EXISTING-FOUNDER-99');
+});
